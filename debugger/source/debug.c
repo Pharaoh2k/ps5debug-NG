@@ -435,34 +435,12 @@ void debug_full_teardown(void *svc) {
 
     int3_iterative_sweep(pid, teardown_bp_addrs, teardown_n_bps);
 
+    /* Clear every LWP of a live target. A PT_GETDBREGS probe reads one thread
+       at most and fails with EBUSY while the target runs. */
     char dr_buf[0x100];
-    memset(dr_buf, 0, sizeof(dr_buf));
-    ptrace_raw(PT_GETDBREGS, pid, dr_buf, 0);
-
-    uint8_t dr7_low = (uint8_t)dr_buf[0x38];
-    int     have_active_dr =
-        (dr7_low & 0x03) || (dr7_low & 0x0C) ||
-        (dr7_low & 0x30) || (dr7_low & 0xC0);
-
     int *lwpids = NULL;
     int  count  = 0;
     int  we_stopped = 0;
-
-    if (!have_active_dr) {
-        int rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
-        if (rc == -1) {
-            if (errno != 16 ) {
-                goto free_and_detach;
-            }
-            if (kill(pid, 17) != 0
-                || debug_wait4_bounded(pid, NULL) != 1) {
-                goto free_and_detach;
-            }
-            we_stopped = 1;
-            ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
-        }
-        goto free_and_detach;
-    }
 
     int rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
     if (rc == -1) {
@@ -475,12 +453,16 @@ void debug_full_teardown(void *svc) {
         }
         we_stopped = 1;
         rc    = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+        if (rc <= 0) {
+            goto free_and_detach;
+        }
         count = rc;
         lwpids = (int *)net_alloc_buffer((unsigned long)(count * 4));
         if (!lwpids) {
             goto free_and_detach;
         }
-        if (ptrace_raw(PT_GETLWPLIST, pid, lwpids, count) == -1) {
+        count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
+        if (count == -1) {
             goto free_and_detach;
         }
     } else {
@@ -489,7 +471,8 @@ void debug_full_teardown(void *svc) {
         if (!lwpids) {
             goto free_and_detach;
         }
-        if (ptrace_raw(PT_GETLWPLIST, pid, lwpids, count) == -1) {
+        count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
+        if (count == -1) {
             goto free_and_detach;
         }
     }
