@@ -900,6 +900,7 @@ int debug_get_thread_list_handle(int fd, struct cmd_packet *packet) {
 
     int count = (int)ptrace_elev(PT_GETNUMLWPS, pid, NULL, 0);
     int we_stopped = 0;
+    int *buf = NULL;
 
     if (count == -1) {
         if (errno != 16 ) { net_send_int32(fd, CMD_ERROR); return 1; }
@@ -913,10 +914,14 @@ int debug_get_thread_list_handle(int fd, struct cmd_packet *packet) {
         we_stopped = 1;
     }
 
-    int   size = count * 4;
-    int  *buf  = (int *)net_alloc_buffer((unsigned long)size);
+    if (count <= 0 || count > INT32_MAX / 4) goto err;
+    int size = count * 4;
+    buf = (int *)net_alloc_buffer((unsigned long)size);
     if (!buf) goto err;
-    if (ptrace_elev(PT_GETLWPLIST, pid, buf, count) == -1) goto err;
+    int listed = (int)ptrace_elev(PT_GETLWPLIST, pid, buf, count);
+    if (listed < 0 || listed > count) goto err;
+    count = listed;
+    size = count * 4;
 
     if (we_stopped) {
         resume_app_via_self_id(pid);

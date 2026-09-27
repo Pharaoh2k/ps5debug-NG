@@ -229,8 +229,11 @@ void elev_restore(struct elev_state *st) {
 long ptrace_elev(int op, int pid, void *addr, int data) {
     struct elev_state es;
     if (elev_save_and_set(&es) != 0) return -1;
+    errno = 0;
     long rc = ptrace_raw(op, pid, addr, data);
+    int saved_errno = errno;
     elev_restore(&es);
+    errno = saved_errno;
     return rc;
 }
 

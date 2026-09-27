@@ -22,6 +22,7 @@ static void run_init_array_once(void)
 extern void server_state_init(void);
 extern void *alloc_client(void);
 extern void free_client(void *svc);
+extern void shutdown_clients(void);
 extern void turboscan_startup_cleanup(void);
 extern int  dispatch_debug_events(void);
 extern void *klog_server_thread(void *arg);
@@ -46,8 +47,6 @@ extern void    *g_proc_rw_mutex;
 extern void    *g_debug_arbiter_mutex;
 
 #define SERVER_PORT       744
-#define SERVER_MAXCLIENTS 12
-extern struct server_client g_clients[SERVER_MAXCLIENTS];
 
 #define PACKET_MAGIC      0xFFAABBCCu
 
@@ -310,12 +309,7 @@ static int start_server(void) {
 
 teardown:
 
-    for (int i = 0; i < SERVER_MAXCLIENTS; i++) {
-        if (g_clients[i].active != 0) {
-            g_clients[i].active = 0;
-            close(g_clients[i].fd);
-        }
-    }
+    shutdown_clients();
     sceNetSocketClose(srv);
     if (g_bcast_fd >= 0) {
         sceNetSocketAbort(g_bcast_fd, 3);

@@ -95,6 +95,7 @@ void    *g_server_mutex  = NULL;
 void    *g_proc_rw_mutex = NULL;
 void    *g_debug_arbiter_mutex = NULL;
 void    *kr_fast_mutex   = NULL;
+static void *g_client_mutex = NULL;
 
 uint32_t g_stopgo_mode          = 0;
 uint32_t g_stopgo_target_pid    = 0;
@@ -108,6 +109,7 @@ uint32_t          g_debug_pending_wait_pid   = 0;
 int32_t           g_debug_pending_wait_status = 0;
 
 void server_state_init(void) {
+    scePthreadMutexInit(&g_client_mutex, NULL, "ps5d_clients");
     if (g_proc_rw_mutex == NULL) {
         scePthreadMutexInit(&g_proc_rw_mutex, NULL, "ps5d_procrw");
     }
@@ -136,13 +138,26 @@ void server_state_init(void) {
 }
 
 void *alloc_client(void) {
+    struct server_client *svc = NULL;
+    scePthreadMutexLock(&g_client_mutex);
     for (int idx = 0; idx < SERVER_MAXCLIENTS; idx++) {
         if (g_clients[idx].active == 0) {
             g_clients[idx].active = (uint32_t)(idx + 1);
-            return &g_clients[idx];
+            svc = &g_clients[idx];
+            break;
         }
     }
-    return NULL;
+    scePthreadMutexUnlock(&g_client_mutex);
+    return svc;
+}
+
+void shutdown_clients(void) {
+    scePthreadMutexLock(&g_client_mutex);
+    for (int idx = 0; idx < SERVER_MAXCLIENTS; idx++) {
+        if (g_clients[idx].active && g_clients[idx].fd >= 0)
+            shutdown(g_clients[idx].fd, SHUT_RDWR);
+    }
+    scePthreadMutexUnlock(&g_client_mutex);
 }
 
 void free_client(void *svc_) {
@@ -156,13 +171,17 @@ void free_client(void *svc_) {
         turboscan_alias_free_idx((unsigned char)slot);
     }
 
-    svc->active = 0;
-
+    scePthreadMutexLock(&g_client_mutex);
     close(svc->fd);
+    svc->fd = -1;
+    scePthreadMutexUnlock(&g_client_mutex);
     if (svc->debugging != 0) {
         scePthreadMutexLock(&g_debug_arbiter_mutex);
         debug_full_teardown(svc->dbgctx);
         scePthreadMutexUnlock(&g_debug_arbiter_mutex);
     }
+    /* Publish the free slot only after teardown and the complete clear. */
+    scePthreadMutexLock(&g_client_mutex);
     memset(svc, 0, SERVER_CLIENT_STRIDE);
+    scePthreadMutexUnlock(&g_client_mutex);
 }
