@@ -1235,7 +1235,7 @@ int debug_thread_info_handle(int fd, struct cmd_packet *packet) {
     thrinfo[0] = gp->lwpid;
     if (kern_get_thread_info(pid, thrinfo) != 0) {
         net_send_int32(fd, CMD_ERROR);
-        return 1;
+        return 0;
     }
 
     struct dbg_thrinfo_response resp;
