@@ -375,12 +375,9 @@ elfldr from etaHEN-class loaders).
 You should see a system notification confirming the payload is alive:
 
 ```
-ps5debug-NG by OSR v1.3.2 [<build fingerprint>] loaded!
+ps5debug-NG v1.3.3 [<build fingerprint>] loaded!
 Firmware: 9.00
-Coded by OpenSourcereR
-Special thanks to
-golden, Ctn,  SiSTRo, EchoStretch, 
-Sonic-Iso & Pharaoh2k!  ❤
+By Pharaoh2k
 ```
 
 (`Firmware:` shows the running console's firmware, e.g. `9.00` or `12.40`.)
@@ -476,8 +473,9 @@ rm -rf ps5-payload-sdk/install
   `-DNDEBUG`). Third-party, unmodified; MIT-licensed.
 - **Keystone** - LLVM-MC-based assembler; cross-compiled here for the PS5
   payload (x86-only, `-fno-exceptions -fno-rtti`, static).
-- **EchoStretch, Sonic-Iso, Pharaoh2k** - contributions and testing.
-- **OSR** (OpenSourcereR) - author.
+- **EchoStretch, Sonic-Iso** - contributions and testing.
+- **OSR** (OpenSourcereR) - original author.
+- **Pharaoh2k** - author and maintainer.
 
 ---
 

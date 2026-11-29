@@ -333,12 +333,10 @@ static void debugger_server_loop(void) {
 
     char loaded_msg[256];
     snprintf(loaded_msg, sizeof(loaded_msg),
-             PS5DEBUG_NG_BRAND_STR " loaded!\n"
+             "ps5debug-NG v" PS5DEBUG_NG_VERSION_STR
+             " [" PS5DEBUG_NG_BUILD_FINGERPRINT_STR "] loaded!\n"
              "Firmware: %u.%02u\n"
-             "Coded by OpenSourcereR\n"
-             "Special thanks to\n"
-             "golden, Ctn,  SiSTRo, EchoStretch, \n"
-             "Sonic-Iso & Pharaoh2k!  \xE2\x9D\xA4\n",
+             "By Pharaoh2k",
              fw_major, fw_minor);
 
     char     ip_buf[16];

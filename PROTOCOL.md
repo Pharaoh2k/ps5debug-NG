@@ -7,7 +7,7 @@ the sources under `debugger/source/`, `common/`, and the client
 value and the on-the-wire value differ (see the bit-swap note in 1.6), both are
 given.
 
-This document reflects `ps5debug-NG v1.3.2` (`common/include/version.h`,
+This document reflects `ps5debug-NG v1.3.3` (`common/include/version.h`,
 `PS5DEBUG_NG_VERSION_STR`). The on-wire **protocol** version reported by
 `CMD_VERSION` is a separate string, currently `"1.3"`.
 
@@ -20,7 +20,7 @@ This document reflects `ps5debug-NG v1.3.2` (`common/include/version.h`,
 | Symbol             | Value                            | Source                                                   |
 |--------------------|----------------------------------|----------------------------------------------------------|
 | protocol version   | `"1.3"`                          | `meta.c` `handle_version` (local `char ver[]="1.3"`)     |
-| branding string    | `"ps5debug-NG by OSR v1.3.2 [<fingerprint>]<NUL>1.1"` | `version.h` `PS5DEBUG_NG_BRAND_STR` via `meta.c` `handle_branding` (NUL-separated capability level appended - see 2.1) |
+| branding string    | `"ps5debug-NG by Pharaoh2k v1.3.3 [<fingerprint>]<NUL>1.1"` | `version.h` `PS5DEBUG_NG_BRAND_STR` via `meta.c` `handle_branding` (NUL-separated capability level appended - see 2.1) |
 | `PACKET_MAGIC`     | `0xFFAABBCC`                     | `main.c:50` (local `#define`)                            |
 | broadcast magic    | `0xFFFFAAAA`                     | `main.c` `broadcast_thread` (raw literal)                |
 | auth magic         | `0xBB40E64D`                     | `protocol.h:249` (`CMD_PROC_AUTH_MAGIC`)                 |
@@ -224,7 +224,7 @@ per-namespace `switch` statements. Three opcodes have no symbolic name at all:
 #### `CMD_BRANDING = 0xBD000501`
 - **Request body:** none.
 - **Response:** `uint32_t length`, then `length` bytes: the human branding string
-  (`"ps5debug-NG by OSR v1.3.2 [<16-hex build fingerprint>]"`), a single `NUL`,
+  (`"ps5debug-NG by Pharaoh2k v1.3.3 [<16-hex build fingerprint>]"`), a single `NUL`,
   then a **capability level**
   string (`"1.1"`), with no trailing NUL. No status word precedes it. (The client
   calls this `CMD_EXT_VERSION`.)
@@ -1355,7 +1355,7 @@ Documented so a developer does not mistake them for bugs:
 
 ---
 
-*This document reflects the `ps5debug-NG v1.3.2` payload
+*This document reflects the `ps5debug-NG v1.3.3` payload
 (`common/include/version.h`; v1.3.1 added the Turbo Scan cancel command `0xBDAACC17`).
 Line numbers cite the sources as of this writing
 and may drift; the source under `common/include/protocol.h`,
