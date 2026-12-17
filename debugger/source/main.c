@@ -5,6 +5,7 @@
 #include "net.h"
 #include "version.h"
 #include "gdbstub.h"
+#include "vsremote.h"
 
 extern int  cmd_handler(int fd, struct cmd_packet *packet, unsigned char client_idx);
 extern void print_ascii_banner(void);
@@ -245,6 +246,14 @@ static int start_server(void) {
         if (scePthreadCreate(&gdb_tid, NULL, gdbstub_server_thread,
                              NULL, "ps5debug_gdb") == 0) {
             scePthreadDetach(gdb_tid);
+        }
+    }
+
+    {
+        ScePthread vs_tid;
+        if (scePthreadCreate(&vs_tid, NULL, vsremote_server_thread,
+                             NULL, "ps5debug_vsremote") == 0) {
+            scePthreadDetach(vs_tid);
         }
     }
 

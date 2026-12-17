@@ -23,9 +23,11 @@ LDLIBS  := -lSceLibcInternal -lkernel_sys -lSceNet -lSceNetCtl -lSceSysCore
 
 WRITE_DIAG       ?= 0
 WRITE_PATH       ?= 0
+VSREMOTE_LOG     ?= 0
 BUILD_FINGERPRINT ?= unfingerprinted
 CFLAGS += -DPS5DEBUG_WRITE_DIAGNOSTICS=$(WRITE_DIAG)
 CFLAGS += -DPS5DEBUG_FORCE_WRITE_PATH=$(WRITE_PATH)
+CFLAGS += -DVSREMOTE_LOG=$(VSREMOTE_LOG)
 CFLAGS += -DPS5DEBUG_NG_BUILD_FINGERPRINT_STR=\"$(BUILD_FINGERPRINT)\"
 
 ZYDIS_CFLAGS := -O3 -DNDEBUG -DZYAN_NO_LIBC -w -I../common/include -Iinclude -I$(ZYDIR)
@@ -35,7 +37,7 @@ CXX_OBJS   := $(patsubst source/%.cpp,$(BUILD_DIR)/%.o,$(CXXFILES))
 CXXFLAGS   := -O2 -I../common/include -Iinclude -I$(KSDIR)/include
 CXX_LDLIBS := -Wl,--start-group -L$(KSDIR)/lib -L$(CXXRT)/lib -lkeystone -lc++ -lc++abi -lunwind -Wl,--end-group
 
-CFILES := $(wildcard ../common/source/*.c) $(wildcard source/*.c)
+CFILES := $(wildcard ../common/source/*.c) $(wildcard source/*.c) $(wildcard source/vsremote/*.c)
 
 all: $(ELF)
 

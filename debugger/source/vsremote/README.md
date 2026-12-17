@@ -1,0 +1,233 @@
+# vsremote: Visual Studio remote debugging for PS5 processes
+
+vsremote implements the wire protocol of Microsoft's remote debugger
+(`msvsmon.exe`) inside the ps5debug-NG payload. Visual Studio can then attach
+to a process on the console with its ordinary **Attach to Process** dialog,
+just as it attaches to a remote Windows machine. No bridge, proxy or
+Windows-side component is needed.
+
+Debugging is at the instruction level: PS5 modules ship without symbols, so
+VS shows disassembly, registers, memory and call stacks, not source code.
+
+## Status
+
+Working on a PS5 (FW 13.20) with Visual Studio 2026: everything listed under
+Features was tested against a running game (Astro's Playroom).
+
+| Part | Tests |
+|---|---|
+| Protocol engine: framing, binary XML codec, session, ~60 operations | Host: four real msvsmon sessions re-encode byte-identically and replay without errors. |
+| Shared debug core (`../dbgcore.c`), also used by the GDB stub | Console: breakpoints, watchpoints, stepping, interrupt races, detach. |
+| PS5 backend and server thread | Console, with VS 2026. |
+| DWARF call stacks and function names | Host: all 48 threads of a running game, recorded on the console, give the same frames, frame registers and names as the reference walk. |
+
+## Using it
+
+1. Load ps5debug-NG on the console as usual. The VS server listens on
+   **port 4026**, the default port of VS 2026's remote debugger.
+2. In Visual Studio: **Debug > Attach to Process**.
+   - Connection type: **Remote (Windows - No Authentication)**.
+   - Connection target: `<ps5-ip>:4026`, or click **Find…**: the console is
+     listed under **Auto Detected** as **PS5-ps5debug-NG**.
+3. Pick a process and click **Attach**. SceShellCore is not listed: the
+   payload runs inside it, so stopping it would stop the debugger too.
+4. Recommended: **Tools > Options > Debugging > General > Show disassembly if
+   source is not available**. Otherwise VS asks for a missing PDB on every
+   frame.
+
+**Function names (optional).** PS5 libraries export functions by NID, an
+11-character hash of the name. Copy a `nids.csv` (a CSV with a header line
+and at least `nid` and `name` columns) to `/data/ps5debug-ng/nids.csv` on the
+console, and call stacks show `libkernel.sprx!sceKernelUsleep+0x4b`. Without
+the file, exports show their raw NID instead. vsremote does not ship a NID
+database. The file is read once per attach, when VS first asks for a name,
+keeping only the NIDs the process exports: with a 26 MB database that makes
+the first break after attaching about 2 s slower.
+
+**Network.** What the payload listens on for VS:
+
+| Port | What |
+|---|---|
+| TCP 4026 | the debugger (msvsmon's port), IPv4 and IPv6 |
+| TCP 4025 | the same, on msvsmon's 32-bit helper port, which VS also contacts |
+| UDP 3702 | WS-Discovery: answers VS's probes, so **Find…** lists the console |
+| UDP 5353, 5355 | mDNS and LLMNR (IPv4 and IPv6): answers lookups of the name `PS5-ps5debug-NG` with the console's IPv4 and IPv6 link-local addresses |
+
+VS looks the name up again every few seconds while the process list is
+open, so the answers must be complete (A and AAAA): with only an IPv4 answer,
+Windows waits about three seconds for IPv6 every time. Once the name
+resolves to both, VS usually connects over IPv6 link-local.
+
+**Security.** Like msvsmon in No Authentication mode, the server accepts any
+client that can reach these ports. Only run it on a network you trust.
+
+## Features
+
+### Processes and attach
+- Process list with names; attach and detach.
+- Detach leaves nothing behind that could crash the target. Breakpoint bytes
+  are restored, debug registers and single-step flags are cleared, and traps
+  already queued on other threads are drained before `PT_DETACH`. The app is
+  then resumed so the system doesn't leave it suspended.
+- **Terminate** detaches instead of killing the process: a stray click must
+  not end a game.
+- If VS disconnects, the target is detached, never left stopped.
+- One debug session at a time, payload-wide. The native debugger (port 744),
+  the GDB stub (port 9256) and vsremote refuse to attach while another of
+  them holds a process.
+
+### Inspecting a stopped process
+- **Modules:** every loaded module (`eboot.bin`, the `.sprx` libraries) with
+  base and size, from the kernel's dynlib list.
+- **Threads:** all threads with their kernel names (e.g. "Draw Geometry",
+  "SceSndzRenderThread").
+- **Call stacks:** Call Stack and Parallel Stacks for every thread.
+  - Unwinding uses the modules' DWARF CFI (`.eh_frame`), so it works through
+    functions without frame pointers.
+  - It falls back to frame-pointer walking where no unwind data covers an
+    address.
+- **Frame names:**
+  - exported functions by name (with `nids.csv`) or raw NID;
+  - other functions as `sub_<offset>+0x..`, from the unwind tables' function
+    starts;
+  - system-call wrappers as `syscall:<name>`, e.g. `syscall:_umtx_op`.
+- **Registers:** general purpose, segments, RFLAGS, x87 (ST0-7, control,
+  status, tag), MMX, SSE (XMM0-15, MXCSR) and AVX (YMM0-15), plus fs/gs base.
+  Caller frames get their unwound RIP, RSP, RBP, RBX and R12-R15.
+- **Memory and disassembly:** Memory, Disassembly and Watch windows read the
+  target. Our own software breakpoints are invisible in reads.
+- **Watch expressions on registers:** VS's expression bytecode
+  (`ExecuteQuery`), covering register reads, constants and conversions.
+
+### Run control
+- **Break All** and **Continue**.
+- **Breakpoints** set in the Disassembly window or by address.
+  - Hardware execution breakpoints by default: 4 debug registers, no code
+    patching, and they work in shared system libraries.
+  - Software (int3) breakpoints only inside the game's own code, and only
+    once the hardware slots are used up. System library pages are shared
+    between processes, so patching them would affect every process.
+- **Stepping:** Step Into, Step Over and Step Out, done on the console as
+  msvsmon does.
+  - Step Over runs a `call` to its return address.
+  - Step Out runs to the caller's return address at the right stack depth.
+  - A `syscall` instruction is stepped by letting the process run until the
+    call returns, so a blocking system call doesn't hang the step.
+  - Other threads are held during a single step.
+- **Data breakpoints** (Debug > New Breakpoint > Data Breakpoint): hardware
+  watchpoints of 1, 2, 4 or 8 bytes, naturally aligned. The target stops on
+  the thread that wrote the value, right after the writing instruction.
+- **Return values** after Step Out are sent to VS. VS only displays them when
+  it has symbols for the function, so with PS5 modules they stay hidden.
+
+## Not supported yet
+
+These are things VS offers that vsremote does not implement yet, roughly in
+order of usefulness:
+
+| Feature | What it needs |
+|---|---|
+| **Crashes as exceptions.** A SIGSEGV, SIGBUS or SIGILL currently shows as a plain break, without VS's "Exception thrown" dialog or the Exception Settings filters. | Map PS5 signals to VS exception events. The message shapes need a capture of a crashing Windows program. |
+| **Editing memory and registers** from the Memory and Registers windows, and **Set Next Statement**. | The write operations (memory, frame registers). dbgcore can already write both. Needs a capture of the requests. |
+| **Modules and threads appearing while the target runs.** Today the lists are refreshed at each stop. | Report load/unload and thread create/exit while running, e.g. by polling the kernel lists. |
+| **Freeze / Thaw thread** in the Threads window. | Map to `PT_SUSPEND` / `PT_RESUME`; needs a capture. |
+| **Conditional breakpoints and hit counts.** | Verify what VS evaluates itself, and what it sends to the monitor, in disassembly-only debugging. |
+| **More than 4 breakpoints in system libraries.** | A safe way to patch a single process's view of a shared page. |
+| **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
+| **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
+| **Symbols and source-level debugging.** | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |
+| **Diagnostic Tools window** (CPU and memory graphs). | Refused on purpose: VS tries to deploy a Windows collector DLL. |
+| **Authentication / encryption.** | Only "No Authentication" is supported. |
+| **Several processes at once.** | One debug session payload-wide today. |
+
+## How it works
+
+```
+Visual Studio ──TCP 4026──> nmf.c        net.tcp framing (preamble, sized envelopes)
+                            nbfx.c       binary XML + per-session string dictionaries
+                            session.c    requests, callbacks, events, step engine
+                            handlers.c   one handler per msvsmon operation
+                            target.h     the debug target interface
+                              ├─ test/fake_target.c   host tests
+                              └─ PS5 backend     dbgcore (../dbgcore.c): ptrace,
+                                                 debug registers, kernel walks
+```
+
+- **Transport.** WCF `net.tcp`: a short preamble, then sized envelopes.
+  Envelopes are SOAP in .NET's binary XML (NBFX). Each direction keeps a
+  session dictionary of strings sent once, capped at 2048 bytes of strings.
+- **Requests.** VS sends a request holding a *batch* of operations. The reply
+  carries one result per operation, either an HRESULT or the operation's
+  output.
+- **Objects.** Objects VS creates (breakpoints, steppers) arrive in the
+  request header's `NewObjects`. Objects the server creates, such as stack
+  walk contexts, must be announced in the reply header, or VS ignores them.
+- **Events.** Debug events (module loaded, breakpoint hit, step complete) are
+  *callbacks*: requests from the server to VS. While waiting for VS's reply,
+  the server keeps serving the nested requests VS makes in the meantime.
+
+The writer reproduces msvsmon's encoding choices (dictionary order, value
+record types, chunking) byte for byte. `test/roundtrip` checks that against
+real captures.
+
+## Development
+
+### Host tests
+
+```
+cd test && make
+./roundtrip   <capture.hexlog> ...      # decode + re-encode every server message
+./replay      <capture.hexlog> ...      # replay VS's side of a session
+./unwind_test <case.txt> <nids.csv>     # stacks and names vs a recorded case
+```
+
+- **roundtrip:** decodes and re-encodes every server-to-VS message of a real
+  msvsmon session, which must come out byte-identical. It also decodes every
+  VS-to-server message.
+- **replay:** feeds VS's recorded half of a session to the session engine on
+  the fake target. It checks that:
+  - every message decodes;
+  - each callback matches one real msvsmon sent;
+  - the stack walk conversation, the frames' register layout, and the
+    breakpoint, step, async break and return value events all match.
+
+- **unwind_test:** replays a case recorded on a console (the memory,
+  registers, modules and exports one reference walk read, and the frames and
+  names it produced) and must reproduce the frames, frame registers and names.
+  Cases contain the game's code pages, so they stay out of the repository.
+
+All tests build with AddressSanitizer and UBSan.
+
+### On the console
+
+Build with `make VSREMOTE_LOG=1` for a log at
+`/data/ps5debug-ng/vsremote.log` (fetch it over FTP); then create the file
+`/data/ps5debug-ng/vsremote-hexlog` to also log every envelope as a hexlog
+line, so a failing session can be decoded. By default nothing is logged.
+
+### Without a console
+
+`test/vsremote_host [port] [--log FILE]` runs the server on the host against the
+fake target (default port 4128). VS on Windows can attach to it through WSL's
+localhost forwarding, which makes protocol work possible without a console.
+
+### Captures
+
+The tests take **hexlogs**: one envelope payload per line, `HEX<N <hex>`
+(VS to server) or `HEX>N <hex>` (server to VS), where N is the connection
+number. `vsremote_host --log` writes this format.
+
+To capture real msvsmon:
+1. Run it on Windows with No Authentication on one port.
+2. Put a TCP proxy in front of it that strips the NMF framing and logs each
+   envelope in this format.
+3. Attach VS through the proxy.
+
+Captures contain the capturing user's machine, user and process names, so
+keep them out of the repository.
+
+### Platform layer
+
+`vr_sys.h` is the only platform interface: socket I/O through `vr_io`, the
+clock, random bytes and logging. `test/host_sys.c` implements it for the
+host; the payload implements it with `sceNet` and the kernel clock.
