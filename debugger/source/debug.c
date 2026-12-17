@@ -210,6 +210,38 @@ extern void kern_thread_cache_flush(void);
 #define DBREG_BLOB_SIZE    0x80
 #define FSGSBASE_BLOB_SIZE 0x10
 
+/* The PS5 kernel's struct dbreg is 0xB8 bytes, not FreeBSD's 0x80: sys_ptrace
+ * copies 0xB8 bytes for PT_GETDBREGS/PT_SETDBREGS (FW 13.20 kernel). After
+ * dr[0..15] come seven AMD MSRs - the DR0-DR3 breakpoint address masks
+ * (C001_1027, C001_1019-101B) and C001_1025, C001_1026, C001_1024 - which
+ * set_dbregs stores in the pcb and cpu_switch loads together with DR0-DR7.
+ *
+ * Handing the kernel a 0x80-byte block therefore loads whatever follows it
+ * into those MSRs: an address mask makes an execution breakpoint match a
+ * whole block of addresses (hits reported away from the breakpoint) and data
+ * watchpoints stop triggering; PT_GETDBREGS overruns the buffer by 0x38.
+ * These wrappers keep the 0x80-byte layout everywhere else (shadow state,
+ * interrupt packet, wire protocol) and give the kernel a full structure whose
+ * extra fields are zero, as in a thread that never had debug registers set. */
+#define KERN_DBREG_SIZE    0xB8
+
+static long ptrace_setdbregs_full(int lwpid, const void *dbregs, bool elevated) {
+    uint64_t full[KERN_DBREG_SIZE / 8];
+    memset(full, 0, sizeof(full));
+    memcpy(full, dbregs, DBREG_BLOB_SIZE);
+    return elevated ? ptrace_elev(PT_SETDBREGS, lwpid, full, 0)
+                    : ptrace_setdbregs_full(lwpid, full, false);
+}
+
+static long ptrace_getdbregs_full(int lwpid, void *dbregs, bool elevated) {
+    uint64_t full[KERN_DBREG_SIZE / 8];
+    memset(full, 0, sizeof(full));
+    long rc = elevated ? ptrace_elev(PT_GETDBREGS, lwpid, full, 0)
+                       : ptrace_raw(PT_GETDBREGS, lwpid, full, 0);
+    memcpy(dbregs, full, DBREG_BLOB_SIZE);
+    return rc;
+}
+
 struct cmd_debug_lwp_packet {
     uint32_t lwpid;
 } __attribute__((packed));
@@ -487,10 +519,10 @@ void debug_full_teardown(void *svc) {
         int lwpid = lwpids[i];
         if (use_kernel_path) {
             if (kern_set_dbregs(pid, lwpid, dr_buf) != 0) {
-                ptrace_raw(PT_SETDBREGS, lwpid, dr_buf, 0);
+                ptrace_setdbregs_full(lwpid, dr_buf, false);
             }
         } else {
-            ptrace_raw(PT_SETDBREGS, lwpid, dr_buf, 0);
+            ptrace_setdbregs_full(lwpid, dr_buf, false);
         }
     }
 
@@ -863,7 +895,7 @@ int debug_set_watchpoint_handle(int fd, struct cmd_packet *packet) {
 
     void *dr_block = (void *)(ctx + 0x2D8);
     for (int i = 0; i < count; i++) {
-        if (ptrace_raw(PT_SETDBREGS, lwpids[i], dr_block, 0) == -1) {
+        if (ptrace_setdbregs_full(lwpids[i], dr_block, false) == -1) {
             if (errno != 0) {
                 free(lwpids);
                 if (we_stopped) goto wp_resume_and_err;
@@ -1083,7 +1115,7 @@ int debug_getdbregs_handle(int fd, struct cmd_packet *packet) {
     if (fw_uses_kernel_dbreg_path()) {
         if (kern_get_dbregs(pid, gp->lwpid, buf) != 0) goto err;
     } else {
-        if (ptrace_elev(PT_GETDBREGS, gp->lwpid, buf, 0) == -1 && errno != 0) goto err;
+        if (ptrace_getdbregs_full(gp->lwpid, buf, true) == -1 && errno != 0) goto err;
     }
 
     if (we_stopped) {
@@ -1118,7 +1150,7 @@ int debug_setdbregs_handle(int fd, struct cmd_packet *packet) {
         goto err;
     }
 
-    if (ptrace_elev(PT_SETDBREGS, sp->lwpid, buf, 0) == -1 && errno != 0) goto err;
+    if (ptrace_setdbregs_full(sp->lwpid, buf, true) == -1 && errno != 0) goto err;
 
     resume_app_via_self_id(pid);
     ptrace_elev(PT_CONTINUE, pid, (void *)1, 0);
@@ -1475,7 +1507,7 @@ int dispatch_debug_events(void) {
     }
 
     if (!got_dbreg) {
-        if (ptrace_raw(PT_GETDBREGS, lwpid, dbreg_buf, 0) != 0) {
+        if (ptrace_getdbregs_full(lwpid, dbreg_buf, false) != 0) {
             resume_app_via_self_id(pid);
             g_debug_phase = DEBUG_PHASE_BROKEN;
             DDE_RETURN(1);
@@ -1541,10 +1573,10 @@ int dispatch_debug_events(void) {
                                 pkt_dr[7] &= clear_mask;
                                 if (use_kernel) {
                                     if (kern_set_dbregs(pid, lwpid, pkt + 0x420) != 0) {
-                                        ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                                        ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
                                     }
                                 } else {
-                                    ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                                    ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
                                 }
                                 ptrace_raw(PT_STEP, lwpid, (void *)1, 0);
                                 int s2 = 0;
@@ -1555,7 +1587,7 @@ int dispatch_debug_events(void) {
                                 if (use_kernel) {
                                     kern_set_dbregs(pid, lwpid, pkt + 0x420);
                                 } else {
-                                    ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                                    ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
                                 }
                             }
                             continue;
@@ -1570,12 +1602,12 @@ int dispatch_debug_events(void) {
                         uint64_t thr_rip = *(uint64_t *)(length_buf + 0x88);
                         if (thr_rip != pkt_rip) continue;
                         uint8_t small_dbreg[128];
-                        ptrace_raw(PT_GETDBREGS, lwp, small_dbreg, 0);
+                        ptrace_getdbregs_full(lwp, small_dbreg, false);
                         uint64_t thr_dr7 = *(uint64_t *)(small_dbreg + 0x38);
                         if (((thr_dr7 >> cl2) & 3) != 0) continue;
                         uint64_t saved_thr_dr7 = thr_dr7;
                         *(uint64_t *)(small_dbreg + 0x38) = thr_dr7 & clear_mask;
-                        ptrace_raw(PT_SETDBREGS, lwp, small_dbreg, 0);
+                        ptrace_setdbregs_full(lwp, small_dbreg, false);
                         ptrace_raw(PT_STEP, lwp, (void *)1, 0);
                         int s3 = 0;
                         while (wait4(pid, &s3, 1, NULL) == 0) {
@@ -1585,7 +1617,7 @@ int dispatch_debug_events(void) {
                         if (use_kernel) {
                             kern_set_dbregs(pid, lwp, small_dbreg);
                         } else {
-                            ptrace_raw(PT_SETDBREGS, lwp, small_dbreg, 0);
+                            ptrace_setdbregs_full(lwp, small_dbreg, false);
                         }
                     }
                 }
@@ -1596,10 +1628,10 @@ int dispatch_debug_events(void) {
             pkt_dr[7] = saved_pkt_dr7 & clear_mask;
             if (use_kernel) {
                 if (kern_set_dbregs(pid, lwpid, pkt + 0x420) != 0) {
-                    ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                    ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
                 }
             } else {
-                ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
             }
             ptrace_raw(PT_STEP, lwpid, (void *)1, 0);
             int s4 = 0;
@@ -1608,7 +1640,7 @@ int dispatch_debug_events(void) {
             if (use_kernel) {
                 kern_set_dbregs(pid, lwpid, pkt + 0x420);
             } else {
-                ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
             }
         }
     }
@@ -1626,9 +1658,9 @@ int dispatch_debug_events(void) {
             pkt_dr[6] = 0;
             if (use_kernel) {
                 if (kern_set_dbregs(pid, lwpid, pkt + 0x420) != 0)
-                    ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                    ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
             } else {
-                ptrace_raw(PT_SETDBREGS, lwpid, pkt + 0x420, 0);
+                ptrace_setdbregs_full(lwpid, pkt + 0x420, false);
             }
             pkt_dr[6] = _saved_dr6;
         }
