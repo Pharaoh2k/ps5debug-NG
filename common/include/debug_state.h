@@ -35,4 +35,9 @@ extern uint32_t          g_debug_pending_wait_pid;
 extern int32_t           g_debug_pending_wait_status;
 extern void             *g_debug_arbiter_mutex;
 
+/* Pid of the dbgcore debug session (GDB stub on port 9256 or VS remote
+   debugger), 0 if none.  Read and written with g_proc_rw_mutex held; native
+   debug attach refuses while it is set. */
+extern volatile int32_t  g_gdbstub_pid;
+
 #endif

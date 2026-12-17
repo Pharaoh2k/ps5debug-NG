@@ -619,7 +619,7 @@ int debug_process_stop_handle(int fd, struct cmd_packet *packet) {
 extern long ptrace_raw(int op, int pid, void *addr, int data);
 
 int debug_attach_handle(int fd, struct cmd_packet *packet) {
-    if (g_debug_attached || g_debug_phase != DEBUG_PHASE_DETACHED) {
+    if (g_debug_attached || g_debug_phase != DEBUG_PHASE_DETACHED || g_gdbstub_pid != 0) {
         net_send_int32(fd, CMD_ALREADY_DEBUG);
         return 1;
     }

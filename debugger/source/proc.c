@@ -421,7 +421,7 @@ int proc_list_handle(int fd, struct cmd_packet *packet) {
     return 0;
 }
 
-static int proc_read_mem_status(uint32_t pid, uint64_t addr,
+int proc_read_mem_status(uint32_t pid, uint64_t addr,
                                 uint64_t len, void *buf) {
     if ((int32_t)pid <= 0 || !buf || len == 0 || addr + len < addr)
         return 1;
