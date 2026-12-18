@@ -72,6 +72,21 @@ static int netctl_text(int code, char *out) {
 
 int net_get_ip_address(char *out)   { return netctl_text(0xE, out); }   // IP_ADDRESS
 
+#if PS5DEBUG_GDBSTUB
+void net_set_debug_conn_options(int fd, int send_timeout_s) {
+    int32_t v = 1;
+    setsockopt(fd, 0xFFFF, 0x0800, &v, 4);          // SO_NOSIGPIPE
+    setsockopt(fd, 6, 1, &v, 4);                    // TCP_NODELAY
+    setsockopt(fd, 0xFFFF, 0x0008, &v, 4);          // SO_KEEPALIVE
+    v = 30; setsockopt(fd, 6, 0x100, &v, 4);        // TCP_KEEPIDLE: probe after 30 s idle
+    v = 5;  setsockopt(fd, 6, 0x200, &v, 4);        // TCP_KEEPINTVL: every 5 s
+    v = 6;  setsockopt(fd, 6, 0x400, &v, 4);        // TCP_KEEPCNT: gone after 6 unanswered
+    if (send_timeout_s > 0) {
+        struct timeval tv = {send_timeout_s, 0};
+        setsockopt(fd, 0xFFFF, 0x1005, &tv, sizeof(tv));   // SO_SNDTIMEO
+    }
+}
+#endif
 
 void *net_alloc_buffer(uint32_t size) {
     if (size == 0) return NULL;

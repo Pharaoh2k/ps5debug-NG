@@ -4,6 +4,12 @@
 #include "sdk_shim.h"
 #include "net.h"
 #include "version.h"
+#if PS5DEBUG_GDBSTUB
+#include "gdbstub.h"
+#endif
+#if PS5DEBUG_GDBSTUB
+#include "dbgcore.h"
+#endif
 
 extern int  cmd_handler(int fd, struct cmd_packet *packet, unsigned char client_idx);
 extern void print_ascii_banner(void);
@@ -237,6 +243,28 @@ static int start_server(void) {
                              NULL, "ps5debug_bcast") == 0) {
             scePthreadDetach(bcast_tid);
         }
+    }
+
+    // The optional debuggers start once: start_server runs again after the
+    // network comes back, and their listeners recover by themselves (a second
+    // copy would fail to bind TCP, or answer UDP twice).
+    static int debuggers_started;
+    if (!debuggers_started) {
+        debuggers_started = 1;
+#if PS5DEBUG_GDBSTUB
+        ScePthread gdb_tid;
+        if (scePthreadCreate(&gdb_tid, NULL, gdbstub_server_thread,
+                             NULL, "ps5debug_gdb") == 0) {
+            scePthreadDetach(gdb_tid);
+        }
+#endif
+#if PS5DEBUG_GDBSTUB
+        ScePthread janitor_tid;
+        if (scePthreadCreate(&janitor_tid, NULL, dbg_janitor_thread,
+                             NULL, "ps5debug_dbgcore") == 0) {
+            scePthreadDetach(janitor_tid);
+        }
+#endif
     }
 
     int srv = sceNetSocket((const char *)0, 2 , 1 , 0);

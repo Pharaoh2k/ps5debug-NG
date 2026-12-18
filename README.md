@@ -292,6 +292,9 @@ the game flagged and stops progressing.
 | 3232  | TCP   | PS5 → client   | Kernel log forwarder                 |
 | 1010  | UDP   | bidirectional  | Discovery beacon (`0xFFFFAAAA`)      |
 
+Builds with the optional GDB stub (see [Building](#building)) also listen
+on TCP 9256 (`GDBSTUB=1`). Standard builds do not.
+
 Every command begins with a 12-byte header:
 
 ```c
@@ -359,6 +362,35 @@ Forced-path diagnostic builds isolate either write engine:
 WRITE_DIAG=1 WRITE_PATH=1 ./build.sh  # DMAP only
 WRITE_DIAG=1 WRITE_PATH=2 ./build.sh  # mdbg only
 ```
+
+Optional GDB remote stub, off by default. Standard builds contain neither
+it nor the debug core it uses (`debugger/source/dbgcore.c`):
+
+```sh
+GDBSTUB=1 ./build.sh                # GDB remote stub on TCP 9256
+```
+
+- **GDB stub** (`GDBSTUB=1`): `gdb -ex 'target extended-remote <ps5-ip>:9256'`,
+  then `attach <pid>`, with the pid from the process list on port 744 (the
+  stub also answers LLDB's `qfProcessInfo`). One connection at a time. Data
+  watchpoints must be 1, 2, 4 or 8 bytes and aligned to their length (the
+  stub does not split larger or unaligned ones).
+
+This listener is unauthenticated, like port 744; enable it only on a
+trusted network.
+
+Only one debug session (native or GDB) can hold a process at a time. While
+GDB holds one, native attach, process-stop, and remote ALLOC, FREE and CALL
+on it are refused.
+
+A GDB client that disappears (crash, cable pulled, no route) ends its
+session after about a minute (TCP keepalive), and the process is detached.
+A client that stops reading is dropped once a send makes no progress for
+10 s; a client that keeps reading, however slowly, is not.
+
+Host tests for the debug core and the GDB stub (real sources, a scripted
+fake kernel, AddressSanitizer): `make -C debugger/test check`; see
+[debugger/test/README.md](debugger/test/README.md).
 
 Set `WRITE_DIAG=1` only when a full debugger write trace is required. The
 bootstrap installer always stays quiet, and stock builds log failures only.

@@ -11,6 +11,7 @@ SDK_INSTALL="$SDK_SRC/install"
 ARTIFACT="$SCRIPT_DIR/ps5debug-NG.elf"
 WRITE_DIAG_MODE="${WRITE_DIAG:-0}"
 WRITE_PATH_MODE="${WRITE_PATH:-0}"
+GDBSTUB_MODE="${GDBSTUB:-0}"
 
 compute_build_fingerprint() {
     local manifest source_fingerprint
@@ -41,8 +42,9 @@ compute_build_fingerprint() {
         sha256sum | cut -c1-64
     )"
     rm -f "$manifest"
-    printf '%s diag=%s path=%s\n' \
-        "$source_fingerprint" "$WRITE_DIAG_MODE" "$WRITE_PATH_MODE" |
+    printf '%s diag=%s path=%s gdbstub=%s\n' \
+        "$source_fingerprint" "$WRITE_DIAG_MODE" "$WRITE_PATH_MODE" \
+        "$GDBSTUB_MODE" |
         sha256sum | cut -c1-16
 }
 
@@ -54,6 +56,10 @@ validate_write_build_mode() {
     case "$WRITE_PATH_MODE" in
         0|1|2) ;;
         *) echo "ERROR: WRITE_PATH must be 0 (auto), 1 (DMAP), or 2 (mdbg)." >&2; exit 1 ;;
+    esac
+    case "$GDBSTUB_MODE" in
+        0|1) ;;
+        *) echo "ERROR: GDBSTUB must be 0 or 1." >&2; exit 1 ;;
     esac
 }
 
@@ -129,7 +135,8 @@ build_debugger() {
     make -B -C debugger \
         BUILD_FINGERPRINT="$fingerprint" \
         WRITE_DIAG="$WRITE_DIAG_MODE" \
-        WRITE_PATH="$WRITE_PATH_MODE"
+        WRITE_PATH="$WRITE_PATH_MODE" \
+        GDBSTUB="$GDBSTUB_MODE"
 }
 
 build_installer() {
