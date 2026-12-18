@@ -777,14 +777,20 @@ static int gdb_handle_M(int fd, const char *payload) {
 // connection is watched: ^C (0x03) interrupts the target (reported as
 // SIGINT).  If the client disconnects -1 is returned and the connection
 // teardown detaches (dbg_detach stops a still-running target first).
-static int gdb_resume_and_wait(int fd, int step, int only_this_thread) {
+// sig: a signal for the target to receive (C/S, vCont;C/S), delivered to
+// sig_lwp (0: the thread of the last stop).  Signal numbers 1-31 are the same
+// in GDB and FreeBSD (but 29).  Stop signals are not delivered: the stopped
+// process would hang the session (a PS5 crash handler stops itself).
+static int gdb_resume_and_wait(int fd, int step, int only_this_thread, int sig, int sig_lwp) {
     if (!gdb_attached())
         return gdb_send_error(fd, 1);
 
     int lwp = 0;
     if (step && (lwp = gdb_target_lwp()) == 0)
         return gdb_send_error(fd, 2);
-    if (dbg_resume(lwp, only_this_thread) != 0)
+    if (sig == 17 || sig == 18 || sig == 21 || sig == 22 || sig < 0 || sig > 31) sig = 0;
+    if (sig && !sig_lwp) sig_lwp = dbg_stopped_thread();
+    if (dbg_resume_signal(lwp, only_this_thread, sig, sig_lwp) != 0)
         return gdb_send_error(fd, 3);
 
     // Let native clients run while the target does: the lock is only taken
@@ -963,15 +969,23 @@ static int gdb_handle_vCont(int fd, const char *payload) {
     if (payload[0] != ';') return gdb_send_error(fd, 1);
 
     char action = payload[1];
-    if (payload[2] == ':') {
-        int64_t tid = (int64_t)hex_to_u64(payload + 3);
-        if (tid > 0) gdb_cur_thread = (int)tid;
+    const char *p = payload + 2;
+    int sig = 0;
+    if (action == 'C' || action == 'S') {          // Csig / Ssig: two hex digits
+        sig = (int)hex_to_u64(p);
+        while (*p && *p != ':' && *p != ';') p++;
+    }
+    int sig_lwp = 0;
+    if (*p == ':') {
+        const char *t = strchr(p + 1, '.');          // pPID.TID or TID
+        int64_t tid = (int64_t)hex_to_u64(t ? t + 1 : p + 1);
+        if (tid > 0) gdb_cur_thread = sig_lwp = (int)tid;
     }
     const char *next = strchr(payload + 1, ';');
     int others_run = next && (next[1] == 'c' || next[1] == 'C') && next[2] != ':';
     switch (action) {
-        case 'c': case 'C': return gdb_resume_and_wait(fd, 0, 0);
-        case 's': case 'S': return gdb_resume_and_wait(fd, 1, !others_run);
+        case 'c': case 'C': return gdb_resume_and_wait(fd, 0, 0, sig, sig_lwp);
+        case 's': case 'S': return gdb_resume_and_wait(fd, 1, !others_run, sig, sig_lwp);
         case 't':           return gdb_handle_questionmark(fd);
         default:            return gdb_send_empty(fd);
     }
@@ -1015,11 +1029,17 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
             return gdb_handle_M(fd, pkt + 1);
 
         case 'c':
-            return gdb_resume_and_wait(fd, 0, 0);
+            return gdb_resume_and_wait(fd, 0, 0, 0, 0);
+
+        case 'C':                                    // Csig[;addr]
+            return gdb_resume_and_wait(fd, 0, 0, (int)hex_to_u64(pkt + 1), 0);
 
         case 's':
-            if (pkt[1] == '\0') return gdb_resume_and_wait(fd, 1, 0);
+            if (pkt[1] == '\0') return gdb_resume_and_wait(fd, 1, 0, 0, 0);
             return gdb_send_empty(fd);
+
+        case 'S':
+            return gdb_resume_and_wait(fd, 1, 0, (int)hex_to_u64(pkt + 1), 0);
 
         case 'H':
             return gdb_handle_H(fd, pkt + 1);

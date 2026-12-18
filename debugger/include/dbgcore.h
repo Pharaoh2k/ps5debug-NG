@@ -125,6 +125,8 @@ struct dbg_stop {
     uint64_t addr;           // breakpoint / watchpoint address, else rip
     uint64_t dr6;            // STOPPED by SIGTRAP: DR6 (B0-B3, BS), else 0
     int      interrupted;    // STOPPED: by dbg_interrupt
+    int      si_code;        // DBG_R_SIGNAL: siginfo si_code (e.g. SEGV_MAPERR), else 0
+    uint64_t si_addr;        // DBG_R_SIGNAL: siginfo si_addr (faulting address), else 0
 };
 
 void dbg_lock(void);
@@ -149,6 +151,9 @@ int  dbg_threads(int **out);       // malloc'd lwp ids; count, or <0
 int  dbg_first_thread(void);       // 0 if none
 int  dbg_stopped_thread(void);     // thread of the last stop (PT_LWPINFO), or 0
 int  dbg_thread_alive(int lwp);
+// Freeze a thread (stopped target): it stays suspended through every resume
+// and step until thawed.  Detach thaws all.  0 = ok.
+int  dbg_freeze(int lwp, int frozen);
 
 // ---- registers ----
 int  dbg_get_regs(int lwp, uint8_t reg[DBG_REG_SIZE]);
@@ -177,10 +182,16 @@ const struct dbg_hw_slot *dbg_hw_slots(void);     // DBG_MAX_HW entries
 // a removed breakpoint is rewound past the int3 if needed and the target
 // resumed.  Detach rewinds threads for removed software breakpoints too.
 int  dbg_resume(int step_lwp, int only_this);
+// The same, delivering signal sig (0: none) to thread sig_lwp: a continue
+// passes it to the process as if no debugger were attached.
+int  dbg_resume_signal(int step_lwp, int only_this, int sig, int sig_lwp);
 int  dbg_running(void);
 void dbg_interrupt(void);          // SIGSTOP; its stop is reported as SIGINT
 int  dbg_poll(struct dbg_stop *out);   // 1: *out filled (session reset unless
                                        // STOPPED), 0: still running
+// Stopped target that may have died meanwhile (e.g. a resume failed):
+// 1 = it exited or is no longer ours (*out filled, session reset), else 0.
+int  dbg_reap(struct dbg_stop *out);
 
 // ---- kernel walks (no ptrace) ----
 int  dbg_processes(struct dbg_proc **out);                       // malloc'd

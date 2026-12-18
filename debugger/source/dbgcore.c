@@ -58,9 +58,14 @@ static int      s_stop_signal;
 static uint64_t s_stop_dr6;
 static struct swbp_slot   s_bps[DBG_MAX_SWBP];
 static struct dbg_hw_slot s_hw[DBG_MAX_HW];
+#define DBG_MAX_FROZEN 64
+static int      s_frozen[DBG_MAX_FROZEN];   // threads frozen by the client
+static int      s_nfrozen;
+static int      s_step_thawed;     // a frozen thread let run for one step
 
-// Breakpoints removed in the last few seconds: their already-queued traps
-// are stale (see dbgcore.h).
+// Breakpoints removed in the last few seconds of running: their
+// already-queued traps are stale (see dbgcore.h).  The seconds count from the
+// first resume after the removal: time spent stopped does not drain queues.
 #define RETIRED_MAX   32
 #define RETIRED_USEC  5000000ull
 
@@ -68,6 +73,7 @@ struct retired_bp {
     uint64_t addr;
     uint64_t when;           // 0: free
     int      sw;             // int3 (rip lands one past it) or hw execution
+    int      stopped;        // removed while stopped: `when` restarts at the next resume
 };
 static struct retired_bp s_retired[RETIRED_MAX];
 static int s_retired_next;
@@ -91,7 +97,7 @@ static int wait_status(int pid, int *status, uint64_t usec) {
 }
 
 static void retire(uint64_t addr, int sw) {
-    s_retired[s_retired_next] = (struct retired_bp){addr, now_usec(), sw};
+    s_retired[s_retired_next] = (struct retired_bp){addr, now_usec(), sw, !s_running};
     s_retired_next = (s_retired_next + 1) % RETIRED_MAX;
 }
 
@@ -132,6 +138,8 @@ void dbg_reset(void) {
     s_step_lwp = 0;
     s_stop_signal = 0;
     s_stop_dr6 = 0;
+    s_nfrozen = 0;
+    s_step_thawed = 0;
     memset(s_bps, 0, sizeof(s_bps));
     memset(s_hw, 0, sizeof(s_hw));
     memset(s_retired, 0, sizeof(s_retired));
@@ -430,12 +438,21 @@ static void capture_dr6(int lwp) {
 static int *s_suspended;
 static int  s_suspended_n;
 
+static int is_frozen(int lwp) {
+    for (int i = 0; i < s_nfrozen; i++)
+        if (s_frozen[i] == lwp) return 1;
+    return 0;
+}
+
+// Frozen threads are left out: they are suspended already, and must not be
+// resumed with the others afterwards.
 static void suspend_others(int keep_lwp) {
     int *lwps;
     int num = list_lwps_raw(s_pid, &lwps);
     int n = 0;
     for (int i = 0; i < num; i++) {
-        if (lwps[i] != keep_lwp && ptrace_raw(PT_SUSPEND, lwps[i], NULL, 0) != -1)
+        if (lwps[i] != keep_lwp && !is_frozen(lwps[i])
+            && ptrace_raw(PT_SUSPEND, lwps[i], NULL, 0) != -1)
             lwps[n++] = lwps[i];
     }
     s_suspended = lwps;
@@ -455,24 +472,67 @@ static void resume_others(int process_alive) {
     s_suspended_n = 0;
 }
 
-static long ptrace_resume(int step_lwp) {
+// sig: delivered to sig_lwp (PT_CONTINUE/PT_STEP name the thread then; the
+// whole process still resumes).
+static long ptrace_resume_sig(int step_lwp, int sig, int sig_lwp) {
     struct elev_state es;
     if (elev_save_and_set(&es) != 0) return -1;
-    long rc = ptrace_raw(step_lwp ? PT_STEP : PT_CONTINUE, step_lwp ? step_lwp : s_pid,
-                         (void *)1, 0);
+    int id = step_lwp ? step_lwp : sig && sig_lwp ? sig_lwp : s_pid;
+    long rc = ptrace_raw(step_lwp ? PT_STEP : PT_CONTINUE, id, (void *)1, sig);
     elev_restore(&es);
     return rc;
 }
 
-int dbg_resume(int step_lwp, int only_this) {
-    if (!dbg_attached() || s_running) return -1;
-    if (step_lwp && only_this) {
-        struct elev_state es;
-        if (elev_save_and_set(&es) != 0) return -1;
-        suspend_others(step_lwp);
+static long ptrace_resume(int step_lwp) { return ptrace_resume_sig(step_lwp, 0, 0); }
+
+// A frozen thread stepped on its own: suspended again once the step stops.
+static void refreeze_step_thread(void) {
+    if (!s_step_thawed) return;
+    struct elev_state es;
+    if (elev_save_and_set(&es) == 0) {
+        ptrace_raw(PT_SUSPEND, s_step_thawed, NULL, 0);
         elev_restore(&es);
     }
-    if (ptrace_resume(step_lwp) == -1) {
+    s_step_thawed = 0;
+}
+
+int dbg_freeze(int lwp, int frozen) {
+    if (!dbg_attached() || s_running || lwp <= 0) return -1;
+    int i = 0;
+    while (i < s_nfrozen && s_frozen[i] != lwp) i++;
+    if (frozen == (i < s_nfrozen)) return 0;
+    if (frozen && s_nfrozen == DBG_MAX_FROZEN) return -1;
+    if (ptrace_elev(frozen ? PT_SUSPEND : PT_RESUME, lwp, NULL, 0) == -1) return -1;
+    if (frozen) s_frozen[s_nfrozen++] = lwp;
+    else s_frozen[i] = s_frozen[--s_nfrozen];
+    return 0;
+}
+
+static void thaw_all(void) {
+    for (int i = 0; i < s_nfrozen; i++)
+        ptrace_raw(PT_RESUME, s_frozen[i], NULL, 0);
+    s_nfrozen = 0;
+}
+
+int dbg_resume(int step_lwp, int only_this) { return dbg_resume_signal(step_lwp, only_this, 0, 0); }
+
+int dbg_resume_signal(int step_lwp, int only_this, int sig, int sig_lwp) {
+    if (!dbg_attached() || s_running) return -1;
+    for (int i = 0; i < RETIRED_MAX; i++)
+        if (s_retired[i].when && s_retired[i].stopped) {
+            s_retired[i].when = now_usec();
+            s_retired[i].stopped = 0;
+        }
+    if (step_lwp && (only_this || is_frozen(step_lwp))) {
+        struct elev_state es;
+        if (elev_save_and_set(&es) != 0) return -1;
+        if (only_this) suspend_others(step_lwp);
+        if (is_frozen(step_lwp) && ptrace_raw(PT_RESUME, step_lwp, NULL, 0) != -1)
+            s_step_thawed = step_lwp;
+        elev_restore(&es);
+    }
+    if (ptrace_resume_sig(step_lwp, sig, sig_lwp) == -1) {
+        refreeze_step_thread();
         resume_others(1);
         return -1;
     }
@@ -544,6 +604,15 @@ static int classify_trap(struct dbg_stop *out) {
     return 0;
 }
 
+// siginfo of the stopped thread's signal (PT_LWPINFO, PL_FLAG_SI).
+static void stop_siginfo(struct dbg_stop *out) {
+    uint8_t li[160];
+    if (out->lwp <= 0 || ptrace_elev(PT_LWPINFO, out->lwp, li, (int)sizeof(li)) != 0) return;
+    if (!(*(uint32_t *)(li + 0x08) & 0x20)) return;     // pl_flags & PL_FLAG_SI
+    out->si_code = *(int32_t *)(li + 0x38);             // pl_siginfo.si_code
+    memcpy(&out->si_addr, li + 0x48, 8);                // pl_siginfo.si_addr
+}
+
 int dbg_poll(struct dbg_stop *out) {
     memset(out, 0, sizeof(*out));
     if (!dbg_attached()) {
@@ -582,6 +651,7 @@ int dbg_poll(struct dbg_stop *out) {
                 return 0;                     // stale: still running
         } else {
             out->reason = DBG_R_SIGNAL;
+            stop_siginfo(out);
         }
         if (sig != 5) s_stop_dr6 = 0;
         if (s_interrupted && !out->interrupted)
@@ -589,6 +659,7 @@ int dbg_poll(struct dbg_stop *out) {
         s_interrupted = 0;
         s_running = 0;
         s_step_lwp = 0;
+        refreeze_step_thread();
         resume_others(1);
         s_stop_signal = sig;
         out->sig = sig;
@@ -600,6 +671,26 @@ int dbg_poll(struct dbg_stop *out) {
         out->kind = DBG_EXITED;
         out->sig = (status >> 8) & 0xFF;
     } else {                                  // WIFSIGNALED
+        out->kind = DBG_SIGNALED;
+        out->sig = status & 0x7F;
+    }
+    dbg_reset();
+    return 1;
+}
+
+int dbg_reap(struct dbg_stop *out) {
+    memset(out, 0, sizeof(*out));
+    if (!dbg_attached() || s_running) return 0;
+    int status = 0;
+    int rc = wait4(s_pid, &status, 1 /* WNOHANG */, NULL);
+    if (rc == 0 || (rc > 0 && (status & 0xFF) == 0x7F)) return 0;   // alive (or a new stop)
+    resume_others(0);
+    if (rc < 0) {
+        out->kind = DBG_LOST;
+    } else if ((status & 0x7F) == 0) {
+        out->kind = DBG_EXITED;
+        out->sig = (status >> 8) & 0xFF;
+    } else {
         out->kind = DBG_SIGNALED;
         out->sig = status & 0x7F;
     }
@@ -774,6 +865,7 @@ void dbg_detach(void) {
     int pid = s_pid;
     struct elev_state es;
     if (elev_save_and_set(&es) == 0) {
+        thaw_all();                           // frozen threads must run, and drain, too
         rewind_int3_threads(sw_addrs, n_sw);
         clear_all_single_step();
         if (drain_pending_stops()) {
