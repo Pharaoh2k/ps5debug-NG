@@ -592,6 +592,17 @@ static int classify_trap(struct dbg_stop *out) {
         out->reason = DBG_R_STEP;
         return 0;
     }
+    // A thread stopped exactly on an active execution breakpoint is its hit,
+    // even without DR6's B bit: setting the debug registers (a step-off, a
+    // breakpoint change) clears DR6 in every thread, including threads whose
+    // hit is still queued.  Execution breakpoints trap before the instruction.
+    for (int i = 0; !single_step && rip && i < DBG_MAX_HW; i++) {
+        if (s_hw[i].active && s_hw[i].type == DBG_HW_EXEC && s_hw[i].addr == rip) {
+            out->reason = DBG_R_HWBP;
+            out->addr = rip;
+            return 0;
+        }
+    }
     if (!single_step && !(dr6 & 0xF) && rip) {
         if (is_retired(rip, 0))
             return 1;
