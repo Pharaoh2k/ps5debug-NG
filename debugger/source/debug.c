@@ -191,7 +191,6 @@ static inline void authid_restore_safe(uint64_t saved_authid) {
 }
 
 extern bool fw_uses_kernel_dbreg_path(void);
-extern bool is_process_stopped(int pid);
 extern bool kern_thread_step_walker(int pid);
 extern int  kern_get_dbregs(int pid, int lwpid, void *dbreg_buf);
 extern int  kern_set_dbregs(int pid, int lwpid, void *dbreg_buf);
@@ -1100,8 +1099,15 @@ int debug_getdbregs_handle(int fd, struct cmd_packet *packet) {
     struct cmd_debug_lwp_packet *gp = (struct cmd_debug_lwp_packet *)packet->data;
     if (!gp) { net_send_int32(fd, CMD_DATA_NULL); return 1; }
 
+    /* PT_GETNUMLWPS succeeds on a stopped target and fails with EBUSY while
+       it runs, as in debug_set_watchpoint_handle. is_process_stopped() saw
+       only a stop nobody had collected yet, so a target waiting at a
+       breakpoint looked running: the SIGSTOP sent to it never produced a
+       stop and the wait timed out. */
     int we_stopped = 0;
-    if (is_process_stopped(pid) == 0) {
+    errno = 0;
+    if (ptrace_elev(PT_GETNUMLWPS, pid, NULL, 0) == -1) {
+        if (errno != 16 /* EBUSY: running */) goto err;
         if (kill(pid, 17) != 0
             || debug_wait4_bounded(pid, NULL) != 1) {
             g_debug_phase = DEBUG_PHASE_BROKEN;
@@ -1112,16 +1118,20 @@ int debug_getdbregs_handle(int fd, struct cmd_packet *packet) {
 
     memset(buf, 0, DBREG_BLOB_SIZE);
 
+    bool ok;
     if (fw_uses_kernel_dbreg_path()) {
-        if (kern_get_dbregs(pid, gp->lwpid, buf) != 0) goto err;
+        ok = kern_get_dbregs(pid, gp->lwpid, buf) == 0;
     } else {
-        if (ptrace_getdbregs_full(gp->lwpid, buf, true) == -1 && errno != 0) goto err;
+        ok = !(ptrace_getdbregs_full(gp->lwpid, buf, true) == -1 && errno != 0);
     }
 
+    /* Resume a target this handler stopped, also when the read failed
+       (e.g. an unknown LWP), so an error never leaves it stopped. */
     if (we_stopped) {
         resume_app_via_self_id(pid);
         ptrace_elev(PT_CONTINUE, pid, (void *)1, 0);
     }
+    if (!ok) goto err;
 
     net_send_int32(fd, CMD_SUCCESS);
     net_send_all(fd, buf, DBREG_BLOB_SIZE);
@@ -1139,9 +1149,10 @@ int debug_setdbregs_handle(int fd, struct cmd_packet *packet) {
 
     struct cmd_debug_setreg_packet *sp = (struct cmd_debug_setreg_packet *)packet->data;
     if (!sp) goto err;
+    if (sp->length != DBREG_BLOB_SIZE) goto err;   /* as debug_setfsgsbase_handle */
 
     net_send_int32(fd, CMD_SUCCESS);
-    net_recv_all(fd, buf, sp->length, 1);
+    if (net_recv_all(fd, buf, DBREG_BLOB_SIZE, 1) < 0) goto err;
 
     if (ptrace_elev(PT_CONTINUE, pid, (void *)1, 0) != 0
         || kill(pid, 17) != 0
@@ -1150,10 +1161,12 @@ int debug_setdbregs_handle(int fd, struct cmd_packet *packet) {
         goto err;
     }
 
-    if (ptrace_setdbregs_full(sp->lwpid, buf, true) == -1 && errno != 0) goto err;
-
+    /* Resume the target this handler stopped, also when the write failed
+       (e.g. an unknown LWP). */
+    bool ok = !(ptrace_setdbregs_full(sp->lwpid, buf, true) == -1 && errno != 0);
     resume_app_via_self_id(pid);
     ptrace_elev(PT_CONTINUE, pid, (void *)1, 0);
+    if (!ok) goto err;
 
     net_send_int32(fd, CMD_SUCCESS);
     return 0;
