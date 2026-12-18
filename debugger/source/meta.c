@@ -91,6 +91,7 @@ struct server_client g_clients[SERVER_MAXCLIENTS];
 void    *curdbgcli       = NULL;
 void    *curdbgctx       = NULL;
 uint32_t g_debug_attached = 0;
+volatile int32_t g_gdbstub_pid = 0;   /* pid held by dbgcore (GDB stub / VS remote), 0 = none */
 void    *g_server_mutex  = NULL;
 void    *g_proc_rw_mutex = NULL;
 void    *g_debug_arbiter_mutex = NULL;

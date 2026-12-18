@@ -42,10 +42,15 @@ int proc_remote_alloc(uint32_t pid, uint64_t *out_addr,
 int proc_remote_free (uint32_t pid, uint64_t addr, uint64_t length);
 int proc_remote_call (int pid, struct sys_proc_call_args *args);
 
+// The relock of an error-checking mutex by its holder: EDEADLK, which the
+// PS5's scePthreadMutexLock returns as SCE 0x8002000b (seen on FW 13.20).
+#define PS5_MUTEX_RELOCK(rc) ((rc) == 0x8002000b || (rc) == 11 /* EDEADLK */)
+
 struct elev_state {
     unsigned long saved_authid;
     uint8_t       saved_caps[16];
     int           valid;
+    int           locked;      // this section took g_proc_rw_mutex (see proc_remote.c)
 };
 long ptrace_raw (int op, int pid, void *addr, int data);
 long ptrace_elev(int op, int pid, void *addr, int data);

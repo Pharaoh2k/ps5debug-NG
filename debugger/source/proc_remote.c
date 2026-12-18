@@ -192,10 +192,20 @@ static void caveat4_diag(int self_pid) {
 }
 #endif
 
-int elev_save_and_set(struct elev_state *st) {
-    int self = getpid();
-    st->valid = 0;
+// The payload's credentials are process-wide: two threads elevating at once
+// would save each other's elevated values and restore the wrong ones (the
+// payload left elevated, or one thread's privileged call failing).  An
+// elevated section therefore holds g_proc_rw_mutex, which every other change
+// of them holds too (sys_proc_rw's priv_syscall_573, the debug event
+// dispatcher's authid bump).  A thread that already holds it (a debug
+// command, the debug core) gets EDEADLK from the default error-checking
+// mutex and keeps its own hold: the section then neither takes nor releases
+// it.  Nested sections in one thread save and restore in order.  Any other
+// lock failure fails the elevation: it would not be exclusive.
+extern void *g_proc_rw_mutex;
 
+static int elev_save_and_set_locked(struct elev_state *st) {
+    int self = getpid();
     intptr_t ucred = kernel_get_proc_ucred_fast((pid_t)self);
     if (ucred == 0) return -1;
 
@@ -211,6 +221,19 @@ int elev_save_and_set(struct elev_state *st) {
         kernel_copyin_fast(&st->saved_authid, ucred + 0x58, sizeof(st->saved_authid));
         return -1;
     }
+    return 0;
+}
+
+int elev_save_and_set(struct elev_state *st) {
+    st->valid = 0;
+    int lrc = scePthreadMutexLock(&g_proc_rw_mutex);
+    st->locked = lrc == 0;
+    if (lrc != 0 && !PS5_MUTEX_RELOCK(lrc)) return -1;
+    if (elev_save_and_set_locked(st) != 0) {
+        if (st->locked) scePthreadMutexUnlock(&g_proc_rw_mutex);
+        st->locked = 0;
+        return -1;
+    }
     st->valid = 1;
     return 0;
 }
@@ -224,6 +247,8 @@ void elev_restore(struct elev_state *st) {
         kernel_copyin_fast(st->saved_caps, ucred + 0x60, 0x10);
     }
     st->valid = 0;
+    if (st->locked) scePthreadMutexUnlock(&g_proc_rw_mutex);
+    st->locked = 0;
 }
 
 long ptrace_elev(int op, int pid, void *addr, int data) {
@@ -238,6 +263,9 @@ long ptrace_elev(int op, int pid, void *addr, int data) {
 }
 
 extern int *__error(void);
+// 0: attached and stopped.  -1: PT_ATTACH failed (not attached: there is
+// nothing to detach, and the process may be another debugger's).
+// -3: attached, but the stop did not come.
 int kern_ptrace_attach_and_wait(int pid)
 {
     if (ptrace_elev(0x0A , pid, 0, 0) == -1) return -1;
@@ -255,7 +283,7 @@ int kern_ptrace_attach_and_wait(int pid)
                     pid, wait_rc, wait_errno, wait_status);
     }
 
-    return (wait_rc == 1) ? 0 : -1;
+    return (wait_rc == 1) ? 0 : -3;
 }
 
 static int resume_app_via_self_id(int pid)
@@ -275,6 +303,11 @@ struct dbgctx_pid { uint32_t pid; };
 
 int proc_rpc_stop_target(int wpid)
 {
+    /* A process the GDB stub or the VS debugger holds (debug core) is theirs:
+       their breakpoints and stops must not be disturbed by a remote call. */
+    if (g_gdbstub_pid != 0 && wpid == g_gdbstub_pid)
+        return PROC_RPC_ERR_DEBUG_STATE;
+
     rpc_arbiter_lock();
     g_rpc_debug_target = 0;
     g_rpc_broken = 0;
@@ -365,9 +398,15 @@ int proc_rpc_stop_target(int wpid)
 
     int rc = kern_ptrace_attach_and_wait(wpid);
     if (rc != 0) {
-        (void)pt_detach(wpid);
+        /* A failed PT_ATTACH means a tracer holds the process: usually this
+           payload, left attached by an earlier call that failed, and the
+           detach lets the next call succeed.  Never a process the GDB stub
+           or the VS debugger holds (also the payload): that detach would
+           leave their breakpoints armed in an untraced game. */
+        int claimed = rc == -1 && g_gdbstub_pid != 0 && g_gdbstub_pid == wpid;
+        if (!claimed) (void)pt_detach(wpid);
         rpc_arbiter_unlock();
-        return -1;
+        return claimed ? PROC_RPC_ERR_DEBUG_STATE : -1;
     }
     return 0;
 }

@@ -35,4 +35,13 @@ extern uint32_t          g_debug_pending_wait_pid;
 extern int32_t           g_debug_pending_wait_status;
 extern void             *g_debug_arbiter_mutex;
 
+/* Pid of the dbgcore debug session (GDB stub on port 9256 or VS remote
+   debugger), 0 if none.  Written with g_proc_rw_mutex held; native debug
+   attach and process-stop read it with that mutex held and refuse while it
+   is set.  The native remote-call path reads it without the mutex (under the
+   arbiter only): a session claimed just after that read makes its PT_ATTACH
+   fail with EBUSY, and that failure is checked against the claim again
+   before anything is detached. */
+extern volatile int32_t  g_gdbstub_pid;
+
 #endif

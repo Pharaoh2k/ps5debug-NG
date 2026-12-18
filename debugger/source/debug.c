@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "protocol.h"
+#include "dbreg.h"
 #include "sdk_shim.h"
 #include "net.h"
 #include "debug.h"
@@ -206,40 +207,10 @@ extern void kern_thread_cache_flush(void);
 
 #define REG_BLOB_SIZE      0xB0
 #define FPREG_BLOB_SIZE    0x340
-#define DBREG_BLOB_SIZE    0x80
+#define DBREG_BLOB_SIZE    DBREG_SIZE
 #define FSGSBASE_BLOB_SIZE 0x10
 
-/* The PS5 kernel's struct dbreg is 0xB8 bytes, not FreeBSD's 0x80: sys_ptrace
- * copies 0xB8 bytes for PT_GETDBREGS/PT_SETDBREGS (FW 13.20 kernel). After
- * dr[0..15] come seven AMD MSRs - the DR0-DR3 breakpoint address masks
- * (C001_1027, C001_1019-101B) and C001_1025, C001_1026, C001_1024 - which
- * set_dbregs stores in the pcb and cpu_switch loads together with DR0-DR7.
- *
- * Handing the kernel a 0x80-byte block therefore loads whatever follows it
- * into those MSRs: an address mask makes an execution breakpoint match a
- * whole block of addresses (hits reported away from the breakpoint) and data
- * watchpoints stop triggering; PT_GETDBREGS overruns the buffer by 0x38.
- * These wrappers keep the 0x80-byte layout everywhere else (shadow state,
- * interrupt packet, wire protocol) and give the kernel a full structure whose
- * extra fields are zero, as in a thread that never had debug registers set. */
-#define KERN_DBREG_SIZE    0xB8
-
-static long ptrace_setdbregs_full(int lwpid, const void *dbregs, bool elevated) {
-    uint64_t full[KERN_DBREG_SIZE / 8];
-    memset(full, 0, sizeof(full));
-    memcpy(full, dbregs, DBREG_BLOB_SIZE);
-    return elevated ? ptrace_elev(PT_SETDBREGS, lwpid, full, 0)
-                    : ptrace_raw(PT_SETDBREGS, lwpid, full, 0);
-}
-
-static long ptrace_getdbregs_full(int lwpid, void *dbregs, bool elevated) {
-    uint64_t full[KERN_DBREG_SIZE / 8];
-    memset(full, 0, sizeof(full));
-    long rc = elevated ? ptrace_elev(PT_GETDBREGS, lwpid, full, 0)
-                       : ptrace_raw(PT_GETDBREGS, lwpid, full, 0);
-    if (rc == 0) memcpy(dbregs, full, DBREG_BLOB_SIZE);   /* on failure the caller's buffer is left as is */
-    return rc;
-}
+/* The kernel takes a 0xB8-byte struct dbreg: see dbreg.h. */
 
 struct cmd_debug_lwp_packet {
     uint32_t lwpid;
@@ -553,6 +524,9 @@ close_socket_and_unlock:
 static const uint32_t k_stopgo_signal_table[3] = { 19u , 17u , 9u  };
 
 int debug_stopgo_handle(int pid, char action) {
+    // A process the GDB stub or the VS debugger holds: signalling it and
+    // collecting its stops here would take them from that debugger.
+    if (g_gdbstub_pid != 0 && pid == g_gdbstub_pid) return -1;
     scePthreadMutexLock(&g_server_mutex);
     g_stopgo_target_pid = (uint32_t)pid;
 
@@ -651,6 +625,15 @@ extern long ptrace_raw(int op, int pid, void *addr, int data);
 
 int debug_attach_handle(int fd, struct cmd_packet *packet) {
     if (g_debug_attached || g_debug_phase != DEBUG_PHASE_DETACHED) {
+        net_send_int32(fd, CMD_ALREADY_DEBUG);   // curdbgcli/ctx are that session's
+        return 1;
+    }
+    if (g_gdbstub_pid != 0) {
+        // The GDB stub or the VS debugger holds a process.  The dispatcher
+        // pointed curdbgcli/ctx at this client (no native session): this
+        // client's slot is freed when it closes, so they must not stay.
+        curdbgcli = NULL;
+        curdbgctx = NULL;
         net_send_int32(fd, CMD_ALREADY_DEBUG);
         return 1;
     }

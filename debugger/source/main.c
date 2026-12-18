@@ -361,7 +361,9 @@ static void debugger_server_loop(void) {
 
             notify(loaded_msg);
 
-            (void)start_server();
+            // A failed start (e.g. port 744 still bound) must not retry at once:
+            // each pass starts the klog and broadcast threads again.
+            if (start_server() != 0) sceKernelSleep(2);
             retry = 0;
             continue;
         }
