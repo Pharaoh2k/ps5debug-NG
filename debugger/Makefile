@@ -23,13 +23,16 @@ LDLIBS  := -lSceLibcInternal -lkernel_sys -lSceNet -lSceNetCtl -lSceSysCore
 
 WRITE_DIAG       ?= 0
 WRITE_PATH       ?= 0
-# Optional GDB stub, off by default: without it the payload opens no extra
-# port and links none of its code (dbgcore.c included).
+VSREMOTE_LOG     ?= 0
+# Optional remote debuggers, off by default: without them the payload opens no
+# extra ports and links none of their code (dbgcore.c included).
 GDBSTUB          ?= 0
+VSREMOTE         ?= 0
 BUILD_FINGERPRINT ?= unfingerprinted
 CFLAGS += -DPS5DEBUG_WRITE_DIAGNOSTICS=$(WRITE_DIAG)
 CFLAGS += -DPS5DEBUG_FORCE_WRITE_PATH=$(WRITE_PATH)
-CFLAGS += -DPS5DEBUG_GDBSTUB=$(GDBSTUB)
+CFLAGS += -DVSREMOTE_LOG=$(VSREMOTE_LOG)
+CFLAGS += -DPS5DEBUG_GDBSTUB=$(GDBSTUB) -DPS5DEBUG_VSREMOTE=$(VSREMOTE)
 CFLAGS += -DPS5DEBUG_NG_BUILD_FINGERPRINT_STR=\"$(BUILD_FINGERPRINT)\"
 
 ZYDIS_CFLAGS := -O3 -DNDEBUG -DZYAN_NO_LIBC -w -I../common/include -Iinclude -I$(ZYDIR)
@@ -43,7 +46,10 @@ CFILES := $(wildcard ../common/source/*.c) $(wildcard source/*.c)
 ifneq ($(GDBSTUB),1)
 CFILES := $(filter-out source/gdbstub.c,$(CFILES))
 endif
-ifneq ($(GDBSTUB),1)
+ifeq ($(VSREMOTE),1)
+CFILES += $(wildcard source/vsremote/*.c)
+endif
+ifeq ($(GDBSTUB)$(VSREMOTE),00)
 CFILES := $(filter-out source/dbgcore.c,$(CFILES))
 endif
 

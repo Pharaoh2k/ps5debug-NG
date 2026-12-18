@@ -7,7 +7,10 @@
 #if PS5DEBUG_GDBSTUB
 #include "gdbstub.h"
 #endif
-#if PS5DEBUG_GDBSTUB
+#if PS5DEBUG_VSREMOTE
+#include "vsremote.h"
+#endif
+#if PS5DEBUG_GDBSTUB || PS5DEBUG_VSREMOTE
 #include "dbgcore.h"
 #endif
 
@@ -258,7 +261,14 @@ static int start_server(void) {
             scePthreadDetach(gdb_tid);
         }
 #endif
-#if PS5DEBUG_GDBSTUB
+#if PS5DEBUG_VSREMOTE
+        ScePthread vs_tid;
+        if (scePthreadCreate(&vs_tid, NULL, vsremote_server_thread,
+                             NULL, "ps5debug_vsremote") == 0) {
+            scePthreadDetach(vs_tid);
+        }
+#endif
+#if PS5DEBUG_GDBSTUB || PS5DEBUG_VSREMOTE
         ScePthread janitor_tid;
         if (scePthreadCreate(&janitor_tid, NULL, dbg_janitor_thread,
                              NULL, "ps5debug_dbgcore") == 0) {

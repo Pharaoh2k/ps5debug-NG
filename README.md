@@ -292,8 +292,9 @@ the game flagged and stops progressing.
 | 3232  | TCP   | PS5 → client   | Kernel log forwarder                 |
 | 1010  | UDP   | bidirectional  | Discovery beacon (`0xFFFFAAAA`)      |
 
-Builds with the optional GDB stub (see [Building](#building)) also listen
-on TCP 9256 (`GDBSTUB=1`). Standard builds do not.
+Builds with the optional remote debuggers (see [Building](#building)) also
+listen on TCP 9256 (`GDBSTUB=1`) and on TCP 4025/4026, UDP 3702, 5353 and
+5355 (`VSREMOTE=1`). Standard builds open none of these.
 
 Every command begins with a 12-byte header:
 
@@ -363,11 +364,13 @@ WRITE_DIAG=1 WRITE_PATH=1 ./build.sh  # DMAP only
 WRITE_DIAG=1 WRITE_PATH=2 ./build.sh  # mdbg only
 ```
 
-Optional GDB remote stub, off by default. Standard builds contain neither
-it nor the debug core it uses (`debugger/source/dbgcore.c`):
+Optional remote debuggers, off by default. Standard builds contain neither,
+nor the shared debug core they use (`debugger/source/dbgcore.c`):
 
 ```sh
 GDBSTUB=1 ./build.sh                # GDB remote stub on TCP 9256
+VSREMOTE=1 ./build.sh               # Visual Studio remote debugger
+GDBSTUB=1 VSREMOTE=1 ./build.sh     # both
 ```
 
 - **GDB stub** (`GDBSTUB=1`): `gdb -ex 'target extended-remote <ps5-ip>:9256'`,
@@ -375,18 +378,24 @@ GDBSTUB=1 ./build.sh                # GDB remote stub on TCP 9256
   stub also answers LLDB's `qfProcessInfo`). One connection at a time. Data
   watchpoints must be 1, 2, 4 or 8 bytes and aligned to their length (the
   stub does not split larger or unaligned ones).
+- **VS remote debugger** (`VSREMOTE=1`): VS 2026 attaches to `<ps5-ip>:4026`
+  with *Remote (Windows - No Authentication)*. The console also answers VS's
+  discovery (UDP 3702) and name lookups (UDP 5353/5355), but only for hosts
+  on its own subnet: VS on another network connects by address. See
+  [debugger/source/vsremote/README.md](debugger/source/vsremote/README.md).
 
-This listener is unauthenticated, like port 744; enable it only on a
+These listeners are unauthenticated, like port 744; enable them only on a
 trusted network.
 
-Only one debug session (native or GDB) can hold a process at a time. While
-GDB holds one, native attach, process-stop, and remote ALLOC, FREE and CALL
-on it are refused.
+Only one debug session (native, GDB or VS) can hold a process at a time.
+While GDB or VS holds one, native attach, process-stop, and remote ALLOC,
+FREE and CALL on it are refused.
 
-A GDB client that disappears (crash, cable pulled, no route) ends its
+A GDB or VS client that disappears (crash, cable pulled, no route) ends its
 session after about a minute (TCP keepalive), and the process is detached.
 A client that stops reading is dropped once a send makes no progress for
-10 s; a client that keeps reading, however slowly, is not.
+10 s (GDB) or 30 s (VS); a client that keeps reading, however slowly, is
+not.
 
 Host tests for the debug core and the GDB stub (real sources, a scripted
 fake kernel, AddressSanitizer): `make -C debugger/test check`; see

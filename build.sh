@@ -12,6 +12,7 @@ ARTIFACT="$SCRIPT_DIR/ps5debug-NG.elf"
 WRITE_DIAG_MODE="${WRITE_DIAG:-0}"
 WRITE_PATH_MODE="${WRITE_PATH:-0}"
 GDBSTUB_MODE="${GDBSTUB:-0}"
+VSREMOTE_MODE="${VSREMOTE:-0}"
 
 compute_build_fingerprint() {
     local manifest source_fingerprint
@@ -42,9 +43,9 @@ compute_build_fingerprint() {
         sha256sum | cut -c1-64
     )"
     rm -f "$manifest"
-    printf '%s diag=%s path=%s gdbstub=%s\n' \
+    printf '%s diag=%s path=%s gdbstub=%s vsremote=%s\n' \
         "$source_fingerprint" "$WRITE_DIAG_MODE" "$WRITE_PATH_MODE" \
-        "$GDBSTUB_MODE" |
+        "$GDBSTUB_MODE" "$VSREMOTE_MODE" |
         sha256sum | cut -c1-16
 }
 
@@ -60,6 +61,10 @@ validate_write_build_mode() {
     case "$GDBSTUB_MODE" in
         0|1) ;;
         *) echo "ERROR: GDBSTUB must be 0 or 1." >&2; exit 1 ;;
+    esac
+    case "$VSREMOTE_MODE" in
+        0|1) ;;
+        *) echo "ERROR: VSREMOTE must be 0 or 1." >&2; exit 1 ;;
     esac
 }
 
@@ -136,7 +141,8 @@ build_debugger() {
         BUILD_FINGERPRINT="$fingerprint" \
         WRITE_DIAG="$WRITE_DIAG_MODE" \
         WRITE_PATH="$WRITE_PATH_MODE" \
-        GDBSTUB="$GDBSTUB_MODE"
+        GDBSTUB="$GDBSTUB_MODE" \
+        VSREMOTE="$VSREMOTE_MODE"
 }
 
 build_installer() {

@@ -71,8 +71,9 @@ static int netctl_text(int code, char *out) {
 }
 
 int net_get_ip_address(char *out)   { return netctl_text(0xE, out); }   // IP_ADDRESS
+int net_get_ipv4_netmask(char *out) { return netctl_text(0xF, out); }   // NETMASK
 
-#if PS5DEBUG_GDBSTUB
+#if PS5DEBUG_GDBSTUB || PS5DEBUG_VSREMOTE
 void net_set_debug_conn_options(int fd, int send_timeout_s) {
     int32_t v = 1;
     setsockopt(fd, 0xFFFF, 0x0800, &v, 4);          // SO_NOSIGPIPE
