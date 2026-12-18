@@ -154,6 +154,38 @@ static int ft_read_memory(vr_target *t, int pid, uint64_t addr, void *buf, size_
     return -1;
 }
 
+static int ft_write_memory(vr_target *t, int pid, uint64_t addr, const void *buf, size_t n) {
+    fake_target *f = F(t);
+    f->wrote_addr = addr;
+    f->nwrote = n < sizeof(f->wrote) ? n : sizeof(f->wrote);
+    memcpy(f->wrote, buf, f->nwrote);
+    return 0;
+}
+
+static int ft_set_register(vr_target *t, int pid, int tid, int reg, uint64_t value) {
+    fake_target *f = F(t);
+    f->set_tid = tid;
+    f->set_reg = reg;
+    f->set_value = value;
+    if (reg == VR_RBX) f->rbx_override = value;
+    return 0;
+}
+
+static int ft_suspend(vr_target *t, int pid, int tid, int delta) {
+    fake_target *f = F(t);
+    int i = 0;
+    while (i < f->nsusp && f->susp[i].tid != tid) i++;
+    if (i == f->nsusp) {
+        if (i == 8) return -1;
+        f->susp[f->nsusp].tid = tid;
+        f->susp[f->nsusp++].count = 0;
+    }
+    int prev = f->susp[i].count;
+    if (delta > 0) f->susp[i].count++;
+    if (delta < 0 && prev) f->susp[i].count--;
+    return prev;
+}
+
 static void push(fake_target *f, const vr_event *ev) {
     if (f->nevents < FAKE_MAX_EVENTS) f->events[f->nevents++] = *ev;
     if (f->base.on_event) f->base.on_event(f->base.on_event_ctx);
@@ -173,14 +205,14 @@ static int ft_poll_event(vr_target *t, vr_event *ev) {
 }
 
 static void ft_stop(vr_target *t, int pid) {
-    vr_event ev = {VR_EV_STOPPED, 100001, 2, 1, VR_STOP_INTERRUPT, 0, 0};
+    vr_event ev = {.kind = VR_EV_STOPPED, .tid = 100001, .sig = 2, .requested = 1, .reason = VR_STOP_INTERRUPT};
     push(F(t), &ev);
 }
 
 static void ft_step(vr_target *t, int pid, int tid) {
     vr_regs r;
     ft_registers(t, pid, tid, &r);
-    vr_event ev = {VR_EV_STOPPED, tid, 5, 0, VR_STOP_STEP, r.rip, 0};
+    vr_event ev = {.kind = VR_EV_STOPPED, .tid = tid, .sig = 5, .reason = VR_STOP_STEP, .addr = r.rip};
     push(F(t), &ev);
 }
 
@@ -233,6 +265,7 @@ static const vr_target_ops k_fake_ops = {
     .terminate = ft_terminate, .close = ft_close, .modules = ft_modules, .threads = ft_threads,
     .registers = ft_registers, .stack = ft_stack, .stack_range = ft_stack_range,
     .stack_token = ft_stack_token, .read_memory = ft_read_memory, .describe = NULL,
+    .write_memory = ft_write_memory, .set_register = ft_set_register, .suspend = ft_suspend,
     .function_start = NULL, .resume = ft_nop_pid, .stop = ft_stop, .step = ft_step,
     .poll_event = ft_poll_event, .add_breakpoint = ft_add_bp, .remove_breakpoint = ft_remove_bp,
     .breakpoint_owners = ft_bp_owners, .watchpoint_problem = ft_wp_problem,

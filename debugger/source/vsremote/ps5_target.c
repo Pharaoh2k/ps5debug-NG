@@ -35,6 +35,7 @@ extern int sceKernelUsleep(unsigned int usec);
 #define MAX_SPURIOUS    32
 #define SPURIOUS_RESUMES 3
 #define REG_CACHE       16
+#define MAX_SUSP        64
 #define PAGE            4096
 #define CACHE_PAGES     256          // per cache: module code/tables, and stack memory
 #define NIDS_PATH       "/data/ps5debug-ng/nids.csv"
@@ -80,6 +81,12 @@ typedef struct {
     int        nat_bp;
     struct { int tid; uint64_t addr; int count; } spurious[MAX_SPURIOUS];
     int        nspurious;
+    struct { int tid, count; } susp[MAX_SUSP];      // Freeze/Thaw counts
+    int        nsusp;
+    // A signal stop to pass on at the next resume (0: none): the target gets
+    // it as if no debugger were attached, unless the thread was moved on.
+    struct { int tid, sig; uint64_t rip; } pend;
+    int        event_tid;            // thread of the last breakpoint/step/fault stop
 
     // Stacks and names.  Memory is read through two page caches: module
     // memory (code, unwind tables) is constant while attached; everything
@@ -204,7 +211,8 @@ static void reset(ps5_target *p) {
     p->threads = NULL;
     p->nmods = p->nthreads = 0;
     memset(p->regs, 0, sizeof(p->regs));
-    p->nbps = p->nwps = p->nat_bp = p->nspurious = 0;
+    p->nbps = p->nwps = p->nat_bp = p->nspurious = p->nsusp = 0;
+    memset(&p->pend, 0, sizeof(p->pend));
 }
 
 // ---- registers ----------------------------------------------------------------
@@ -332,6 +340,10 @@ static void refresh_after_stop(ps5_target *p) {
 // Turn a dbgcore stop into a VS event (lock held).  report = 0: record the
 // stop (caches, breakpoint positions) without telling VS.  Returns 1 if an
 // event was queued, 0 if the stop was absorbed (target may be running again).
+static void resume_locked(ps5_target *p);
+static int fault_signal(int sig);
+static int stop_signal(int sig);
+
 static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
     vr_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -367,12 +379,40 @@ static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
         at_bp_set(p, tid, ev.addr);
     if (!report) return 0;
 
+    if (ev.reason == VR_STOP_SIGNAL && !st->interrupted) {
+        p->pend.tid = tid;
+        p->pend.sig = st->sig;
+        p->pend.rip = rip_of(p, tid);
+        if (!fault_signal(st->sig)) {
+            // Not a crash (SIGUSR1, SIGALRM, SIGPIPE...): the game's business.
+            // Passed on at once, unless a Break All is waiting for this stop.
+            // A stop signal is not: the stopped game would hang the session
+            // (a crash handler may stop itself for the crash reporter).
+            if (stop_signal(st->sig)) {
+                vr_log("  [ps5] stop signal %d on thread %#x not delivered", st->sig, tid);
+                memset(&p->pend, 0, sizeof(p->pend));
+            }
+            if (!p->stop_requested) {
+                if (p->pend.sig) vr_log("  [ps5] signal %d on thread %#x passed to the process", st->sig, tid);
+                resume_locked(p);
+                return 0;
+            }
+            ev.reason = VR_STOP_INTERRUPT;
+        }
+        if (ev.reason == VR_STOP_SIGNAL) {
+            ev.sig_code = st->si_code;
+            ev.fault_addr = st->si_addr;
+            ev.ip = p->pend.rip;
+        }
+    }
+
     // One instruction does not load modules or start threads: skip the
     // kernel walks on single steps (they add up on every F10/F11).
     if (!(stepping && ev.reason == VR_STOP_STEP))
         refresh_after_stop(p);
     ev.requested = p->stop_requested;
     p->stop_requested = 0;
+    p->event_tid = ev.reason == VR_STOP_INTERRUPT ? 0 : tid;
 
     if (ev.reason == VR_STOP_TRAP && !ev.requested) {
         int k = 0;
@@ -391,6 +431,15 @@ static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
     }
     push_event(p, &ev);
     return 1;
+}
+
+// Signals reported to VS as exceptions; the others are passed on silently.
+static int fault_signal(int sig) {
+    return sig == 4 || sig == 6 || sig == 8 || sig == 10 || sig == 11 || sig == 12;  // ILL ABRT FPE BUS SEGV SYS
+}
+
+static int stop_signal(int sig) {
+    return sig == 17 || sig == 18 || sig == 21 || sig == 22;          // STOP TSTP TTIN TTOU
 }
 
 // Wait (lock held) up to ms for the running target to stop.  1 = *st filled.
@@ -447,27 +496,50 @@ static int step_off_breakpoints(ps5_target *p) {
 
 static void resume_locked(ps5_target *p) {
     if (!p->attached || dbg_running()) return;
+    int sig = 0, sig_tid = p->pend.tid;
+    if (p->pend.sig) {
+        if (rip_of(p, sig_tid) == p->pend.rip) sig = p->pend.sig;
+        else vr_log("  [ps5] thread %#x was moved off the fault; signal %d not delivered",
+                    sig_tid, p->pend.sig);
+        memset(&p->pend, 0, sizeof(p->pend));
+    }
     if (step_off_breakpoints(p)) return;
-    if (dbg_attached() && dbg_resume(0, 0) != 0)
-        vr_log("  [ps5] resume failed");
+    if (sig) vr_log("  [ps5] delivering signal %d to thread %#x", sig, sig_tid);
+    if (!dbg_attached() || dbg_resume_signal(0, 0, sig, sig_tid) == 0) return;
+    if (sig && dbg_resume(0, 0) == 0) {
+        vr_log("  [ps5] delivering signal %d failed; resumed without it", sig);
+        return;
+    }
+    struct dbg_stop st;
+    for (int i = 0; i < 20; i++) {                  // e.g. the crash handler ended the game
+        if (dbg_reap(&st)) {
+            handle_stop(p, &st, 1);
+            return;
+        }
+        sceKernelUsleep(50000);
+    }
+    vr_log("  [ps5] resume failed; reporting the target as stopped");
+    vr_event ev = {.kind = VR_EV_STOPPED, .tid = p->main_tid, .sig = 2, .reason = VR_STOP_INTERRUPT};
+    push_event(p, &ev);
 }
 
 // Breakpoint changes while the target runs: stop it without telling VS,
 // change, resume.  If a real stop arrives instead of the interrupt it is
 // reported, and the target stays stopped.
 static int pause_begin(ps5_target *p) {
-    if (!dbg_running()) return 0;
-    dbg_interrupt();
-    struct dbg_stop st;
-    if (!wait_stop(&st, 10000)) {
-        vr_log("  [ps5] target did not stop for a breakpoint change");
-        return 0;
+    for (int tries = 0; dbg_running() && tries < 4; tries++) {
+        dbg_interrupt();
+        struct dbg_stop st;
+        if (!wait_stop(&st, 10000)) {
+            vr_log("  [ps5] target did not stop for a breakpoint change");
+            return 0;
+        }
+        if (st.kind == DBG_STOPPED && st.interrupted) {
+            handle_stop(p, &st, 0);
+            return 1;
+        }
+        handle_stop(p, &st, 1);          // reported (stays stopped), or a signal passed on
     }
-    if (st.kind == DBG_STOPPED && st.interrupted) {
-        handle_stop(p, &st, 0);
-        return 1;
-    }
-    handle_stop(p, &st, 1);
     return 0;
 }
 
@@ -594,6 +666,95 @@ static int t_read_memory(vr_target *t, int pid, uint64_t addr, void *buf, size_t
     uint64_t got = dbg_read_mem(addr, buf, n);
     dbg_unlock();
     return got == n ? 0 : -1;
+}
+
+// ---- changes --------------------------------------------------------------------
+
+// After a write: registers, stacks and the stack token are stale; module
+// pages are cached for the whole session, so drop the ones written.
+static void invalidate(ps5_target *p, uint64_t addr, size_t n) {
+    p->gen++;
+    for (int i = 0; i < CACHE_PAGES; i++)
+        if (p->cmod[i].state && p->cmod[i].addr < addr + n && addr < p->cmod[i].addr + PAGE)
+            p->cmod[i].state = 0;
+}
+
+static int t_write_memory(vr_target *t, int pid, uint64_t addr, const void *buf, size_t n) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached || dbg_running() || n == 0) return -1;
+    dbg_lock();
+    int rc = dbg_write_mem(addr, buf, n);
+    invalidate(p, addr, n);
+    dbg_unlock();
+    vr_log("  [ps5] wrote %zu byte(s) at %#llx%s", n, (unsigned long long)addr, rc ? ": FAILED" : "");
+    return rc;
+}
+
+static int t_set_register(vr_target *t, int pid, int tid, int reg, uint64_t value) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached || dbg_running() || reg < 0 || reg > VR_RFLAGS) return -1;
+    int off = reg == VR_RIP ? DBG_REG_RIP : reg == VR_RFLAGS ? DBG_REG_RFLAGS : k_gp_offsets[reg];
+    dbg_lock();
+    // A thread stopped inside a system call (right after its syscall
+    // instruction, and not the thread that hit a breakpoint or finished a
+    // step there) restarts the call on resume: the kernel moves RIP back to
+    // the syscall instruction and RAX still holds the call number, so
+    // changing either would make a different call, or land elsewhere.
+    uint8_t code[2];
+    uint64_t rip = rip_of(p, tid);
+    if ((reg == VR_RAX || reg == VR_RIP) && tid != p->event_tid && rip > 2
+        && dbg_read_mem(rip - 2, code, 2) == 2 && code[0] == 0x0F && code[1] == 0x05) {
+        dbg_unlock();
+        vr_log("  [ps5] thread %#x is inside a system call; %s not changed", tid, reg == VR_RAX ? "RAX" : "RIP");
+        return -1;
+    }
+    uint8_t raw[DBG_REG_SIZE];
+    int rc = dbg_get_regs(tid, raw);
+    if (rc == 0) {
+        memcpy(raw + off, &value, 8);
+        rc = dbg_set_regs(tid, raw);
+    }
+    invalidate(p, 0, 0);
+    dbg_unlock();
+    vr_log("  [ps5] thread %#x register %d = %#llx%s", tid, reg, (unsigned long long)value, rc ? ": FAILED" : "");
+    return rc;
+}
+
+static int t_suspend(vr_target *t, int pid, int tid, int delta) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached) return -1;
+    int i = 0;
+    while (i < p->nsusp && p->susp[i].tid != tid) i++;
+    int prev = i < p->nsusp ? p->susp[i].count : 0;
+    if (delta == 0 || (delta < 0 && prev == 0)) return prev;
+    if (dbg_running()) return -1;
+    dbg_lock();
+    int rc = 0;
+    if (delta > 0 && prev == 0) rc = i < MAX_SUSP ? dbg_freeze(tid, 1) : -1;
+    if (delta < 0 && prev == 1) rc = dbg_freeze(tid, 0);
+    dbg_unlock();
+    if (rc) {
+        vr_log("  [ps5] %s thread %#x failed", delta > 0 ? "freezing" : "thawing", tid);
+        return -1;
+    }
+    if (i == p->nsusp) p->susp[p->nsusp++].tid = tid;
+    p->susp[i].count = prev + (delta > 0 ? 1 : -1);
+    if (!p->susp[i].count) p->susp[i] = p->susp[--p->nsusp];
+    vr_log("  [ps5] thread %#x suspension count %d -> %d", tid, prev, prev + (delta > 0 ? 1 : -1));
+    return prev;
+}
+
+static size_t t_read_memory_prefix(vr_target *t, int pid, uint64_t addr, void *buf, size_t n) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached || n == 0) return 0;
+    dbg_lock();
+    uint64_t got = dbg_read_mem(addr, buf, n);
+    dbg_unlock();
+    return (size_t)got;
 }
 
 // ---- stacks and names --------------------------------------------------------------
@@ -729,6 +890,7 @@ static void t_step(vr_target *t, int pid, int tid) {
     uint64_t addr = 0;
     for (int i = 0; i < p->nat_bp; i++)
         if (p->at_bp[i].tid == tid) addr = p->at_bp[i].addr;
+    memset(&p->pend, 0, sizeof(p->pend));
     struct dbg_stop st;
     if (addr && bp_find(p, addr) && rip_of(p, tid) == addr) {
         if (sync_step(p, tid, addr, &st))    // stepping off the breakpoint is the step
@@ -751,7 +913,7 @@ static void t_stop(vr_target *t, int pid) {
         dbg_interrupt();
     } else {
         p->stop_requested = 0;
-        vr_event ev = {VR_EV_STOPPED, p->main_tid, 2, 1, VR_STOP_INTERRUPT, 0, 0};
+        vr_event ev = {.kind = VR_EV_STOPPED, .tid = p->main_tid, .sig = 2, .requested = 1, .reason = VR_STOP_INTERRUPT};
         push_event(p, &ev);
     }
     dbg_unlock();
@@ -929,6 +1091,7 @@ static const vr_target_ops k_ps5_ops = {
     .terminate = t_terminate, .close = t_close, .modules = t_modules, .threads = t_threads,
     .registers = t_registers, .stack = t_stack, .stack_range = t_stack_range,
     .stack_token = t_stack_token, .read_memory = t_read_memory, .describe = t_describe,
+    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .suspend = t_suspend,
     .function_start = t_function_start, .resume = t_resume, .stop = t_stop, .step = t_step,
     .poll_event = t_poll_event, .add_breakpoint = t_add_breakpoint,
     .remove_breakpoint = t_remove_breakpoint, .breakpoint_owners = t_breakpoint_owners,

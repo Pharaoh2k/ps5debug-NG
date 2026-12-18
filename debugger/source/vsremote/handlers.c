@@ -216,9 +216,8 @@ static void write_frame(vr_session *s, vr_writer *w, const vr_walk *walk, const 
     vr_w_start(w, "Frames");
     vr_write_thread_ref(s, w, &walk->thread);
     vr_w_start(w, "InstructionAddress");
-    vr_w_start(w, "DkmNativeInstructionAddress");
-    vr_write_native_address(s, w, f->ip);
-    vr_w_end(w, 2);
+    vr_write_instruction_address(s, w, f->ip);
+    vr_w_end(w, 1);
     vr_w_leaf_u64(w, "FrameBase", f->rsp + f->size);
     vr_w_leaf_u64(w, "FrameSize", f->size);
     vr_w_leaf_int(w, "Flags", top ? 0x201 : 0x200);
@@ -239,6 +238,11 @@ static void write_frame(vr_session *s, vr_writer *w, const vr_walk *walk, const 
     vr_random_bytes(id, 16);
     vr_w_leaf_uuid(w, "UniqueId", id);
     vr_w_end(w, 1);
+    for (int i = 0; top && i < s->nthreads; i++)
+        if (s->threads[i].tid == walk->tid) {
+            s->threads[i].top_ip = f->ip;
+            s->threads[i].top_base = f->rsp + f->size;
+        }
 }
 
 // 64 opaque bytes per (prefix, token): VS only compares and sends them back.
@@ -312,18 +316,14 @@ static void fill_walk(vr_session *s, vr_writer *w, void *ctx) {
 
 static int next_walk_slot;
 
-// Target stack, cut at the first frame outside a known module.
-// TODO: real msvsmon's shape for such frames is not captured yet.
+// Target stack.  A top frame outside every module (a jump through a bad
+// pointer) is kept, as msvsmon shows it; deeper ones end the walk.
 static void unwind(vr_session *s, vr_walk *walk) {
     walk->frames = (vr_frame *)malloc(sizeof(vr_frame) * VR_MAX_FRAMES);
     int n = walk->frames ? s->target->ops->stack(s->target, s->proc.pid, walk->tid, walk->frames, VR_MAX_FRAMES) : 0;
     walk->nframes = 0;
     for (int i = 0; i < n; i++) {
-        if (!vr_module_for(s, walk->frames[i].ip, NULL, NULL)) {
-            vr_log("  [TODO] frame ip=%#llx is outside every module; stack cut there",
-                   (unsigned long long)walk->frames[i].ip);
-            break;
-        }
+        if (i > 0 && !vr_module_for(s, walk->frames[i].ip, NULL, NULL)) break;
         walk->nframes++;
     }
 }
@@ -398,7 +398,15 @@ static vr_result h_read_memory(vr_session *s, vr_node *op, vr_msg *m) {
     buf_ctx *bc = (buf_ctx *)msg_alloc(m, sizeof(buf_ctx));
     if (!bc || !(bc->data = (uint8_t *)vr_arena_alloc(&m->arena, (size_t)size + 1))) return vr_status(VR_E_FAIL);
     bc->n = (size_t)size;
-    if (s->target->ops->read_memory(s->target, s->proc.pid, addr, bc->data, bc->n)) return vr_status(VR_E_PARTIAL_COPY);
+    if (s->target->ops->read_memory(s->target, s->proc.pid, addr, bc->data, bc->n)) {
+        // Flags 1 (partial reads allowed): the readable start of the range,
+        // e.g. the Memory window showing the top of a stack.
+        int64_t flags = vr_get_int(vr_find(op, "Flags"), 0);
+        size_t got = (flags & 1) && s->target->ops->read_memory_prefix
+            ? s->target->ops->read_memory_prefix(s->target, s->proc.pid, addr, bc->data, bc->n) : 0;
+        if (!got) return vr_status(VR_E_PARTIAL_COPY);
+        bc->n = got;
+    }
     return out(fill_buffer, bc);
 }
 
@@ -645,6 +653,10 @@ static void fill_query(vr_session *s, vr_writer *w, void *ctx) {
     vr_w_leaf_int(w, "FailureReason", 0);
 }
 
+static int top_frame_thread(vr_session *s, vr_node *frame);
+static int cv_writable(int64_t id, int *reg, size_t *off, size_t *size);
+static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n);
+
 static vr_result h_execute_query(vr_session *s, vr_node *op, vr_msg *m) {
     vr_node *query = vr_path(op, "Query", "DkmCompiledILInspectionQuery", NULL);
     if (!query) {
@@ -698,6 +710,19 @@ static vr_result h_execute_query(vr_session *s, vr_node *op, vr_msg *m) {
                 top->n = dsize;
                 memset(top->bytes, 0, sizeof(top->bytes));
                 for (size_t i = 0; i < dsize; i++) top->bytes[i] = (uint8_t)(v >> (8 * i));
+            } else if (strcmp(ins->name, "DkmILRegisterWrite") == 0) {
+                // An assignment in Watch/Immediate (e.g. rip = ...): the top
+                // value into a register of the query's frame, if that is the top
+                // frame of its thread.
+                int64_t id = vr_get_int(vr_find(ins, "RegisterId"), -1);
+                int tid = top_frame_thread(s, vr_path(op, "ILContext", "StackFrame", NULL));
+                if (!sp || tid < 0) goto unsupported;
+                il_value *v = &stack[--sp];
+                int rc = write_register(s, tid, id, v->bytes, v->n);
+                if (rc) {
+                    vr_log("  [EDIT] ExecuteQuery: register %lld of thread %#x not written", (long long)id, tid);
+                    return vr_status(rc > 0 ? VR_E_NOTIMPL : VR_E_FAIL);
+                }
             } else if (strcmp(ins->name, "DkmILReturnTop") == 0) {
                 if (!sp || ic->nresults == 8) goto unsupported;
                 ic->results[ic->nresults++] = stack[sp - 1];
@@ -713,6 +738,180 @@ unsupported:
     return vr_status(VR_E_NOTIMPL);
 }
 
+// ---- changes: memory, registers, Set Next Statement, Freeze / Thaw ---------------------
+
+static vr_result h_write_memory(vr_session *s, vr_node *op, vr_msg *m) {
+    if (!s->attached || !s->target->ops->write_memory) return vr_status(VR_E_FAIL);
+    uint64_t addr = vr_get_u64(vr_find(op, "Address"), 0);
+    vr_node *data = vr_find(op, "Data");
+    if (!data || data->value.kind != VR_V_BYTES || !data->value.len) return vr_status(VR_E_FAIL);
+    vr_log("  [EDIT] write %zu byte(s) at %#llx", data->value.len, (unsigned long long)addr);
+    if (s->target->ops->write_memory(s->target, s->proc.pid, addr, data->value.data, data->value.len))
+        return vr_status(VR_E_PARTIAL_COPY);
+    return vr_status(VR_S_OK);
+}
+
+// The thread of a frame VS sends back, if the frame is the top of a recent
+// walk (live registers); -1 otherwise.  VS keeps sending the frame it walked
+// until it walks again (e.g. one write per digit typed), so a frame is
+// matched by what that walk reported, not by the live RIP.
+static int top_frame_thread(vr_session *s, vr_node *frame) {
+    vr_uuid thread;
+    if (vr_get_uuid(vr_path(frame, "Thread", "UniqueId", NULL), &thread)) return -1;
+    int tid = vr_thread_tid(s, &thread);
+    uint64_t ip = vr_get_u64(vr_path(frame, "InstructionAddress", "DkmNativeInstructionAddress",
+                                     "CPUInstruction", "InstructionPointer", NULL), 0);
+    uint64_t base = vr_get_u64(vr_find(frame, "FrameBase"), 0);
+    for (int i = 0; i < s->nthreads; i++)
+        if (tid > 0 && s->threads[i].tid == tid && s->threads[i].top_ip == ip && s->threads[i].top_base == base)
+            return tid;
+    return -1;
+}
+
+// CodeView id -> (VR_RAX..VR_RFLAGS, byte offset, size).
+static int cv_writable(int64_t id, int *reg, size_t *off, size_t *size) {
+    int full;
+    if (cv_subreg(id, &full, off, size)) id = full;
+    else *off = 0, *size = id == CV_EFLAGS ? 4 : 8;
+    if (id >= CV_RAX && id < CV_RAX + VR_NGP) *reg = (int)(id - CV_RAX);
+    else if (id == CV_RIP) *reg = VR_RIP;
+    else if (id == CV_EFLAGS) *reg = VR_RFLAGS;
+    else return 0;
+    return 1;
+}
+
+// CodeView register id <- little-endian bytes (merged into the full
+// register for a part such as EAX).  0 = written, 1 = not a writable
+// register, -1 = failed.
+static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n) {
+    int reg;
+    size_t off, size;
+    if (!s->target->ops->set_register || !cv_writable(id, &reg, &off, &size)) return 1;
+    vr_regs regs;
+    if (s->target->ops->registers(s->target, s->proc.pid, tid, &regs)) return -1;
+    uint64_t v = reg == VR_RIP ? regs.rip : reg == VR_RFLAGS ? regs.rflags : regs.gp[reg];
+    for (size_t i = 0; i < size; i++) {
+        uint64_t b = i < n ? bytes[i] : 0;
+        v = (v & ~(0xFFull << (8 * (off + i)))) | b << (8 * (off + i));
+    }
+    vr_log("  [EDIT] thread %#x register %lld = %#llx", tid, (long long)id, (unsigned long long)v);
+    return s->target->ops->set_register(s->target, s->proc.pid, tid, reg, v) ? -1 : 0;
+}
+
+static vr_result h_set_register(vr_session *s, vr_node *op, vr_msg *m) {
+    if (!s->attached) return vr_status(VR_E_FAIL);
+    int64_t id = vr_get_int(vr_find(op, "RegisterIndex"), -1);
+    vr_node *value = vr_find(op, "Value");
+    int tid = top_frame_thread(s, vr_find(op, "StackWalkFrame"));
+    if (tid < 0 || !value || value->value.kind != VR_V_BYTES) {
+        vr_log("  [EDIT] register %lld: not a register of a top frame", (long long)id);
+        return vr_status(VR_E_NOTIMPL);
+    }
+    int rc = write_register(s, tid, id, value->value.data, value->value.len);
+    if (rc > 0) vr_log("  [EDIT] register %lld is not writable", (long long)id);
+    return vr_status(rc > 0 ? VR_E_NOTIMPL : rc < 0 ? VR_E_FAIL : VR_S_OK);
+}
+
+static vr_result h_set_next_statement(vr_session *s, vr_node *op, vr_msg *m) {
+    if (!s->attached || !s->target->ops->set_register) return vr_status(VR_E_FAIL);
+    int tid = top_frame_thread(s, vr_find(op, "Frame"));
+    vr_node *ip = vr_path(op, "NewStatement", "DkmNativeInstructionAddress", "CPUInstruction",
+                          "InstructionPointer", NULL);
+    if (tid < 0 || !ip) {
+        vr_log("  [EDIT] Set Next Statement: not the top frame of a known thread");
+        return vr_status(VR_E_NOTIMPL);
+    }
+    uint64_t rip = vr_get_u64(ip, 0);
+    vr_log("  [EDIT] thread %#x: next statement %#llx", tid, (unsigned long long)rip);
+    if (s->target->ops->set_register(s->target, s->proc.pid, tid, VR_RIP, rip)) return vr_status(VR_E_FAIL);
+    return vr_status(VR_S_OK);
+}
+
+typedef struct { const char *name; int64_t count; } count_ctx;
+
+static void fill_count(vr_session *s, vr_writer *w, void *ctx) {
+    count_ctx *c = (count_ctx *)ctx;
+    vr_w_leaf_int(w, c->name, c->count);
+}
+
+// Suspend / Resume answer the count before the call; GetSuspensionCount the count.
+static vr_result suspension(vr_session *s, vr_node *op, vr_msg *m, int delta) {
+    vr_uuid thread;
+    if (!s->attached || !s->target->ops->suspend
+        || vr_get_uuid(vr_path(op, "Thread", "UniqueId", NULL), &thread))
+        return vr_status(VR_E_FAIL);
+    int tid = vr_thread_tid(s, &thread);
+    int prev = tid < 0 ? -1 : s->target->ops->suspend(s->target, s->proc.pid, tid, delta);
+    if (prev < 0) return vr_status(VR_E_FAIL);
+    vr_log("  [EDIT] thread %#x: %s (count was %d)", tid,
+           delta > 0 ? "freeze" : delta < 0 ? "thaw" : "query", prev);
+    count_ctx *c = (count_ctx *)msg_alloc(m, sizeof(count_ctx));
+    if (!c) return vr_status(VR_E_FAIL);
+    c->name = delta ? "ExternalSuspensionCount" : "SuspensionCount";
+    c->count = prev;
+    return out(fill_count, c);
+}
+
+static vr_result h_suspend(vr_session *s, vr_node *op, vr_msg *m) { return suspension(s, op, m, 1); }
+static vr_result h_resume(vr_session *s, vr_node *op, vr_msg *m) { return suspension(s, op, m, -1); }
+static vr_result h_suspension_count(vr_session *s, vr_node *op, vr_msg *m) { return suspension(s, op, m, 0); }
+
+// VS registers its Exception Settings as triggers, and the monitor decides
+// from them which exceptions to report (VS stops for every event it gets).
+// Kept: Win32 code triggers (a later one for the same code wins), the Win32
+// category trigger and the global trigger; their SourceId names the hit.
+static const uint8_t k_win32_category[16] = {0x35, 0x6d, 0x47, 0x3b, 0x01, 0xa4, 0xd2, 0x11,
+                                             0xaa, 0xd4, 0x00, 0xc0, 0x4f, 0x99, 0x01, 0x71};
+
+static void exception_trigger(vr_session *s, vr_node *op, int add) {
+    vr_node *t = vr_find(op, "Trigger");
+    vr_node *code_t = vr_find(t, "DkmExceptionCodeTrigger");
+    vr_node *cat_t = vr_find(t, "DkmExceptionCategoryTrigger");
+    vr_node *glob_t = vr_find(t, "DkmExceptionGlobalTrigger");
+    vr_node *any = code_t ? code_t : cat_t ? cat_t : glob_t;
+    if (!any) return;
+    int stage = (int)vr_get_int(vr_find(any, "ProcessingStage"), 0);
+    vr_uuid cat;
+    int win32 = !vr_get_uuid(vr_find(any, "ExceptionCategory"), &cat) && !memcmp(cat.b, k_win32_category, 16);
+    if (code_t && win32) {
+        vr_get_uuid(vr_find(op, "SourceId"), &s->exc_source);
+        uint32_t code = (uint32_t)vr_get_int(vr_find(code_t, "Code"), 0);
+        int i = 0;
+        while (i < s->nexc_codes && s->exc_codes[i].code != code) i++;
+        if (!add) {
+            if (i < s->nexc_codes) s->exc_codes[i] = s->exc_codes[--s->nexc_codes];
+        } else if (i < s->nexc_codes || s->nexc_codes < (int)(sizeof(s->exc_codes) / sizeof(s->exc_codes[0]))) {
+            if (i == s->nexc_codes) s->nexc_codes++;
+            s->exc_codes[i].code = code;
+            s->exc_codes[i].stage = (uint8_t)stage;
+        }
+    } else if (cat_t && win32) {
+        s->exc_win32_stage = add ? stage : -1;
+    } else if (glob_t && stage < 0x80) {         // the 0x80 one is not about breaking
+        s->exc_global_stage = add ? stage : -1;
+    }
+}
+
+static vr_result h_exception_trigger(vr_session *s, vr_node *op, vr_msg *m) {
+    exception_trigger(s, op, 1);
+    return vr_status(VR_S_OK);
+}
+
+static vr_result h_exception_trigger_remove(vr_session *s, vr_node *op, vr_msg *m) {
+    exception_trigger(s, op, 0);
+    return vr_status(VR_S_OK);
+}
+
+// No export near an address (msvsmon's answer for an address in a module's
+// own data), and the end of a walk VS did not open with the cached variant.
+static void fill_no_export(vr_session *s, vr_writer *w, void *ctx) {
+    vr_w_null(w, "ExportName");
+    vr_w_leaf_int(w, "ByteOffset", 0);
+}
+static vr_result h_no_export(vr_session *s, vr_node *op, vr_msg *m) { return out(fill_no_export, NULL); }
+static void fill_end_of_stack(vr_session *s, vr_writer *w, void *ctx) { vr_w_leaf_bool(w, "EndOfStack", 1); }
+static vr_result h_walk_next_frames(vr_session *s, vr_node *op, vr_msg *m) { return out(fill_end_of_stack, NULL); }
+
 // ---- table ------------------------------------------------------------------------------
 
 static const struct { const char *name; vr_handler fn; } k_handlers[] = {
@@ -727,6 +926,8 @@ static const struct { const char *name; vr_handler fn; } k_handlers[] = {
     {"IDkmTopFrameReturnValueProvider1714_GetTopFrameReturnValue1714", h_empty_out},
     {"IDkmLaunchTimeTelemetryService160_GetLaunchCompleteMonitorTelemetryProperties", h_empty_out},
     {"IDkmNativeExportTableDecoder_FindExportName", h_empty_out},   // no export (msvsmon, for 'qword')
+    {"IDkmNativeExportTableDecoder_FindNearestExport", h_no_export},
+    {"IDkmMergedMonitorStackWalk_RuntimeWalkNextFrames", h_walk_next_frames},
     {"IDkmThreadNameQuery_GetThreadName", h_thread_name},
     {"IDkmMergedMonitorStackWalk164_RuntimeWalkNextFramesAndCheckCache164", h_stack_walk},
     {"IDkmMemoryOperation_ReadMemory", h_read_memory},
@@ -734,8 +935,8 @@ static const struct { const char *name; vr_handler fn; } k_handlers[] = {
     {"IDkmManagedThreadProperties_GetManagedThreadProperties", h_managed_thread},
     {"IDkmThreadDisplayPropertiesQuery_GetThreadDisplayProperties", h_thread_display},
     {"IDkmCausalityMonitor_OnAttachToProcess", h_ok},
-    {"IDkmExceptionManager_AddExceptionTrigger", h_ok},
-    {"IDkmExceptionManager_RemoveExceptionTrigger", h_ok},
+    {"IDkmExceptionManager_AddExceptionTrigger", h_exception_trigger},
+    {"IDkmExceptionManager_RemoveExceptionTrigger", h_exception_trigger_remove},
     {"DkmEngineSettings_SetDotnetVisualizerExtensionInfos", h_ok},
     {"DkmEngineSettings_SetAllowOutOfProcessSymbolLoading", h_ok},
     {"DkmEngineSettings_SetIsAutomaticDecompilationEnabled", h_ok},
@@ -766,6 +967,13 @@ static const struct { const char *name; vr_handler fn; } k_handlers[] = {
     {"IDkmMonitorDeploymentAgent_ReadNext", h_no_deployment},
     {"IDkmMonitorDeploymentAgent_DeleteFile", h_no_deployment},
     {"IDkmStopDebuggingOperations_Detach", h_detach},
+    {"IDkmMemoryOperation_WriteMemory", h_write_memory},
+    {"IDkmRegisterWrite_SetRegisterValue", h_set_register},
+    {"IDkmRuntimeSetNextStatement_SetNextStatement", h_set_next_statement},
+    {"IDkmAfterSetNextStatementNotification_OnSetNextStatementCompleted", h_ok},
+    {"IDkmThreadSuspension_Suspend", h_suspend},
+    {"IDkmThreadSuspension_Resume", h_resume},
+    {"IDkmThreadSuspension_GetSuspensionCount", h_suspension_count},
     {"IDkmStopDebuggingOperations_Terminate", h_terminate},
 };
 

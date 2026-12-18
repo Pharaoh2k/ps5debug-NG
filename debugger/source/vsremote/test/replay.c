@@ -11,6 +11,9 @@
 //                 frames' register layout must match real msvsmon's.
 //   [3] stopping events (captures with a step): breakpoint hit, step complete,
 //                 async break and return values must match real shapes.
+//   [4] changes (captures with a memory write): memory and register writes,
+//                 Set Next Statement, Freeze/Thaw counts, the exception
+//                 triggers' SourceId, and the exception event's shape.
 //
 //   replay <capture.hexlog> [...]
 
@@ -209,19 +212,29 @@ static void count_problems(const char *line) {
 
 // ---- [1] replay ----------------------------------------------------------------------
 
+// Callback shapes of every capture given: each is a real msvsmon variant.
+static shape_set *g_real_shapes;
+
 static int check_replay(capture_t *c) {
     // Real msvsmon's event logical thread = the one VS answers callbacks on.
     vr_uuid event_ltid;
     int have_ltid = 0;
+    int av_stage = -1;          // VS's last setting for access violations, if sent
     vr_rsession rs = {0};
-    for (int i = 0; i < c->n && !have_ltid; i++) {
+    for (int i = 0; i < c->n; i++) {
         if (c->e[i].dir != '<') continue;
         vr_arena a = {0};
         const char *err;
         vr_node *root = vr_parse(&rs, &a, c->e[i].data, c->e[i].len, &err);
         vr_node *body = root ? body_of(root) : NULL;
-        if (body && !strcmp(body->name, "DuplexCallbackReplyType"))
+        if (!have_ltid && body && !strcmp(body->name, "DuplexCallbackReplyType"))
             have_ltid = vr_get_uuid(vr_path(body, "Header", "LogicalThreadId", NULL), &event_ltid) == 0;
+        for (vr_node *op = vr_find(body, "Request") ? vr_find(body, "Request")->child : NULL; op; op = op->next) {
+            vr_node *ct = vr_path(op, "Trigger", "DkmExceptionCodeTrigger", NULL);
+            if (!strcmp(op->name, "IDkmExceptionManager_AddExceptionTrigger") && ct
+                && (uint32_t)vr_get_int(vr_find(ct, "Code"), 0) == 0xC0000005)
+                av_stage = (int)vr_get_int(vr_find(ct, "ProcessingStage"), -1);
+        }
         vr_arena_free(&a);
     }
     vr_rsession_free(&rs);
@@ -253,6 +266,9 @@ static int check_replay(capture_t *c) {
     g_problems = 0;
     vr_log_hook = count_problems;
     vr_session_run(s);
+    // Every operation of a batch counts (VS sends 700+ exception triggers).
+    int settings_ok = av_stage < 0 || exception_stage(s, 0xC0000005) == av_stage;
+    if (!settings_ok) printf("    access violation setting %d, VS sent %d\n", exception_stage(s, 0xC0000005), av_stage);
     vr_session_close(s);
     vr_log_hook = NULL;
 
@@ -272,11 +288,10 @@ static int check_replay(capture_t *c) {
     printf("[1] replay (#%s): sent %d envelopes, %d decode errors, %d handler errors/TODOs\n",
            c->key, nours, errors, g_problems);
 
-    shape_set *real = (shape_set *)calloc(1, sizeof(shape_set));
+    shape_set *real = g_real_shapes;
     shape_set *mine = (shape_set *)calloc(1, sizeof(shape_set));
-    callback_shapes(c->e, c->n, '>', real);
     callback_shapes(ours, nours, '>', mine);
-    int ok = errors == 0 && g_problems == 0;
+    int ok = errors == 0 && g_problems == 0 && settings_ok;
     for (int i = 0; i < mine->n; i++) {
         if (!shape_has(real, mine->op[i], NULL)) {
             printf("    %s: no reference in capture\n", mine->op[i]);
@@ -441,7 +456,7 @@ static int check_stack_walk(capture_t *c) {
         if (k == 2) ft.rbx_override = 0xDEAD;                    // the stack changes
         vr_node *op = k == 0 ? walk_request(&msg.arena, &s->proc_uuid, &t_uuid, &vs_ctx, 2, 0)
                              : walk_request(&msg.arena, &s->proc_uuid, &t_uuid, &ctx, 5000, 1);
-        msg.ops[0] = op;
+        msg.ops = &op;
         msg.nops = 1;
         vr_result r = h_stack_walk(s, op, &msg);
         m.outlen = 0;
@@ -584,9 +599,275 @@ static int check_event_shapes(capture_t *c) {
     return ok;
 }
 
+// ---- [4] changes and exceptions ----------------------------------------------------------
+
+static vr_node *leaf_bytes(vr_arena *a, const char *name, const void *v, size_t n) {
+    vr_node *x = mk(a, name);
+    uint8_t *b = (uint8_t *)vr_arena_alloc(a, n + 1);
+    memcpy(b, v, n);
+    x->value.kind = VR_V_BYTES; x->value.data = b; x->value.len = n;
+    return x;
+}
+
+static vr_node *leaf_u64(vr_arena *a, const char *name, uint64_t v) {
+    vr_node *x = mk(a, name);
+    x->value.kind = VR_V_INT; x->value.i = (int64_t)v;
+    return x;
+}
+
+static vr_node *frame_node(vr_arena *a, const char *name, const vr_uuid *thread, uint64_t ip, uint64_t base) {
+    vr_node *f = mk(a, name);
+    vr_node *th = add(f, mk(a, "Thread"));
+    add(th, leaf_uuid(a, "UniqueId", thread));
+    vr_node *cpu = add(add(add(f, mk(a, "InstructionAddress")), mk(a, "DkmNativeInstructionAddress")), mk(a, "CPUInstruction"));
+    add(cpu, leaf_u64(a, "InstructionPointer", ip));
+    add(f, leaf_u64(a, "FrameBase", base));
+    vr_uuid id;
+    vr_random_bytes(id.b, 16);                // VS's own frame id: not ours
+    add(f, leaf_uuid(a, "UniqueId", &id));
+    return f;
+}
+
+static int count_of(vr_result r) {
+    return r.kind == VR_RES_OUT ? (int)((count_ctx *)r.ctx)->count : -100;
+}
+
+static int check_changes(capture_t *c) {
+    int has_write = 0;
+    vr_rsession rs = {0};
+    vr_uuid source = {{0}};
+    fake_target ft;
+    fake_target_init(&ft);
+    vr_session *s = (vr_session *)calloc(1, sizeof(vr_session));
+    mem_io m = {NULL, 0, 0, NULL, 0, 0};
+    vr_io io = {&m, mem_recv, mem_send, NULL};
+    vr_session_init(s, &io, &ft.base, 1);
+    s->attached = 1;
+    ft.base.ops->process(&ft.base, 58, &s->proc);
+    vr_random_bytes(s->proc_uuid.b, 16);
+    vr_module mods[3];
+    int nm = ft.base.ops->modules(&ft.base, 58, mods, 3);
+    for (int i = 0; i < nm; i++) { s->modules[i].m = mods[i]; vr_random_bytes(s->modules[i].id.b, 16); }
+    s->nmodules = nm;
+
+    // VS's recorded requests: the exception triggers set our SourceId.
+    vr_msg dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    for (int i = 0; i < c->n; i++) {
+        if (c->e[i].dir != '<') continue;
+        vr_arena a = {0};
+        const char *err;
+        vr_node *root = vr_parse(&rs, &a, c->e[i].data, c->e[i].len, &err);
+        vr_node *req = vr_find(root ? body_of(root) : NULL, "Request");
+        for (vr_node *op = req ? req->child : NULL; op; op = op->next) {
+            if (!strcmp(op->name, "IDkmMemoryOperation_WriteMemory")) has_write = 1;
+            if (!strcmp(op->name, "IDkmExceptionManager_AddExceptionTrigger")) h_exception_trigger(s, op, &dummy);
+            if (!strcmp(op->name, "XapiExceptionTriggerHitEvent")) {}
+        }
+        vr_arena_free(&a);
+    }
+    vr_rsession_free(&rs);
+    if (!has_write) { vr_session_close(s); free(s); return 1; }
+    // The SourceId real msvsmon put in its hits.
+    vr_rsession rs2 = {0};
+    for (int i = 0; i < c->n; i++) {
+        if (c->e[i].dir != '>') continue;
+        vr_arena a = {0};
+        const char *err;
+        vr_node *root = vr_parse(&rs2, &a, c->e[i].data, c->e[i].len, &err);
+        vr_node *hit = vr_path(root ? body_of(root) : NULL, "Request",
+                               "IDkmStoppingEventManagerDispatcherService_SendStoppingEventsToIDE",
+                               "Events", "XapiExceptionTriggerHitEvent", "Hit", NULL);
+        if (hit) vr_get_uuid(vr_find(hit, "SourceId"), &source);
+        vr_arena_free(&a);
+    }
+    vr_rsession_free(&rs2);
+    int src_ok = same_uuid(&source, &s->exc_source) && source.b[0];
+    // Exception Settings from VS's triggers: access violation breaks when
+    // thrown (33), others when unhandled (the global 32).
+    src_ok = src_ok && exception_stage(s, 0xC0000005) == 33 && exception_stage(s, 0xC000001D) == 32
+             && exception_stage(s, 0x12345678) == (s->exc_global_stage >= 0 ? s->exc_global_stage : 0x20);
+
+    vr_arena a = {0};
+    vr_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    vr_uuid thread;
+    vr_random_bytes(thread.b, 16);
+    s->threads[0].tid = 100001; s->threads[0].id = thread; s->nthreads = 1;
+    s->threads[0].top_ip = 0x401a30; s->threads[0].top_base = 0x7ff0100;
+
+    // memory
+    vr_node *op = mk(&a, "IDkmMemoryOperation_WriteMemory");
+    add(op, leaf_u64(&a, "Address", 0x7ff615482bd0ull));
+    add(op, leaf_bytes(&a, "Data", "\x27\x28", 2));
+    vr_result r = h_write_memory(s, op, &msg);
+    int mem_ok = r.status == VR_S_OK && ft.wrote_addr == 0x7ff615482bd0ull && ft.nwrote == 2 && ft.wrote[1] == 0x28;
+
+    // registers: RAX, then EAX (merged into RAX), then a caller frame (refused)
+    op = mk(&a, "IDkmRegisterWrite_SetRegisterValue");
+    add(op, frame_node(&a, "StackWalkFrame", &thread, 0x401a30, 0x7ff0100));
+    add(op, leaf_int(&a, "RegisterIndex", 328));
+    add(op, leaf_bytes(&a, "Value", "\x34\x12\0\0\0\0\0\0", 8));
+    r = h_set_register(s, op, &msg);
+    int reg_ok = r.status == VR_S_OK && ft.set_tid == 100001 && ft.set_reg == VR_RAX && ft.set_value == 0x1234;
+    op = mk(&a, "IDkmRegisterWrite_SetRegisterValue");
+    add(op, frame_node(&a, "StackWalkFrame", &thread, 0x401a30, 0x7ff0100));
+    add(op, leaf_int(&a, "RegisterIndex", 18));                     // ECX
+    add(op, leaf_bytes(&a, "Value", "\xef\xbe\xad\xde", 4));
+    r = h_set_register(s, op, &msg);
+    reg_ok = reg_ok && r.status == VR_S_OK && ft.set_reg == VR_RCX && ft.set_value == 0xdeadbeef;
+    op = mk(&a, "IDkmRegisterWrite_SetRegisterValue");
+    add(op, frame_node(&a, "StackWalkFrame", &thread, 0x401b00, 0x7ff0180));
+    add(op, leaf_int(&a, "RegisterIndex", 328));
+    add(op, leaf_bytes(&a, "Value", "\0\0\0\0\0\0\0\0", 8));
+    ft.set_reg = -1;
+    r = h_set_register(s, op, &msg);
+    reg_ok = reg_ok && r.status == VR_E_NOTIMPL && ft.set_reg == -1;
+
+    // Set Next Statement
+    op = mk(&a, "IDkmRuntimeSetNextStatement_SetNextStatement");
+    add(op, frame_node(&a, "Frame", &thread, 0x401a30, 0x7ff0100));
+    vr_node *ns = add(add(add(op, mk(&a, "NewStatement")), mk(&a, "DkmNativeInstructionAddress")), mk(&a, "CPUInstruction"));
+    add(ns, leaf_u64(&a, "InstructionPointer", 0x401a35));
+    r = h_set_next_statement(s, op, &msg);
+    int sns_ok = r.status == VR_S_OK && ft.set_reg == VR_RIP && ft.set_value == 0x401a35;
+
+    // An assignment in the Watch window: PushConstant, RegisterWrite 33 (RIP).
+    op = mk(&a, "IDkmCompiledInspectionQueryProcessor_ExecuteQuery");
+    vr_node *q = add(add(op, mk(&a, "Query")), mk(&a, "DkmCompiledILInspectionQuery"));
+    vr_node *pc = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+    add(pc, leaf_bytes(&a, "Value", "\x1a\x1a\x40\0\0\0\0\0", 8));
+    vr_node *rw = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILRegisterWrite"));
+    add(rw, leaf_int(&a, "RegisterId", 33));
+    add(add(op, mk(&a, "ILContext")), frame_node(&a, "StackFrame", &thread, 0x401a30, 0x7ff0100));
+    ft.set_reg = -1;
+    r = h_execute_query(s, op, &msg);
+    sns_ok = sns_ok && r.kind == VR_RES_OUT && ft.set_reg == VR_RIP && ft.set_value == 0x401a1a;
+
+    // Freeze / Thaw: Suspend and Resume answer the count before; Get the count.
+    op = mk(&a, "IDkmThreadSuspension_Suspend");
+    vr_node *th = add(op, mk(&a, "Thread"));
+    add(th, leaf_uuid(&a, "UniqueId", &thread));
+    int c1 = count_of(h_suspend(s, op, &msg)), c2 = count_of(h_suspension_count(s, op, &msg));
+    int c3 = count_of(h_resume(s, op, &msg)), c4 = count_of(h_suspension_count(s, op, &msg));
+    int susp_ok = c1 == 0 && c2 == 1 && c3 == 1 && c4 == 0;
+    vr_arena_free(&a);
+    vr_arena_free(&msg.arena);
+
+    // exception event shape vs real msvsmon's
+    shape_set *real = g_real_shapes;
+    vr_event ev = {.kind = VR_EV_STOPPED, .tid = 100001, .sig = 11, .reason = VR_STOP_SIGNAL,
+                   .sig_code = 1, .fault_addr = 0x2a0, .ip = mods[0].base + 0x100};
+    vr_log_quiet = 1;
+    int exc_ok = 1;
+    for (int k = 0; k < 3; k++) {
+        m.outlen = 0;
+        vr_wsession_free(&s->wsess);
+        vr_wsession_init(&s->wsess);
+        exc_ctx x;
+        memset(&x, 0, sizeof(x));
+        x.ev = &ev;
+        x.thread = thread;
+        if (k == 1) { ev.sig = 8; ev.sig_code = 2; }  // SIGFPE, integer division by zero: no parameters
+        if (k == 2) { ev.sig = 11; ev.ip = ev.fault_addr = 0x6e038c; }   // a jump outside every module
+        exception_code(&ev, &x);
+        x.stage = k ? STAGE_UNHANDLED : STAGE_THROWN;
+        cb_stopping_event(s, "XapiExceptionTriggerHitEvent", fill_exception, &x);
+        s->closed = 0;
+        env_t *e;
+        int n = split_nmf(m.out, m.outlen, &e);
+        shape_set *mine = (shape_set *)calloc(1, sizeof(shape_set));
+        callback_shapes(e, n, '>', mine);
+        int match = mine->n > 0 && shape_has(real, mine->op[0], mine->sk[0]);
+        if (!match && mine->n) printf("--- ours:\n%s", mine->sk[0]);
+        exc_ok &= match;
+        free(e);
+    }
+    // A crashed process: every thread's exit, then the process's, with the
+    // crash's Win32 code, each shaped as real msvsmon's.
+    m.outlen = 0;
+    vr_wsession_free(&s->wsess);
+    vr_wsession_init(&s->wsess);
+    vr_random_bytes(s->threads[1].id.b, 16);
+    s->threads[1].tid = 100002;
+    s->nthreads = 2;
+    // VS's side: a StatusCode reply to each of the three callbacks.
+    vr_wsession vs;
+    vr_wsession_init(&vs);
+    uint8_t *replies = NULL;
+    size_t rlen = 0;
+    for (int k = 0; k < 3; k++) {
+        vr_writer w;
+        vr_w_init(&w, &vs);
+        vr_w_envelope_start(&w, VR_ACTION "DuplexCallbackReply", NULL);
+        vr_w_start(&w, "DuplexCallbackReplyType");
+        vr_w_xmlns(&w, VR_NS);
+        vr_w_start(&w, "Header");
+        vr_w_leaf_uuid(&w, "LogicalThreadId", s->event_ltid.b);
+        vr_w_empty(&w, "ClosedObjects");
+        vr_w_empty(&w, "NewObjects");
+        vr_w_end(&w, 1);
+        vr_w_start(&w, "Reply");
+        vr_w_leaf_int(&w, "StatusCode", 0);
+        vr_w_end(&w, 4);                     // Reply, DuplexCallbackReplyType, s:Body, s:Envelope
+        size_t n = 0;
+        uint8_t *p = vr_w_finish(&w, &n);
+        vr_w_free(&w);
+        replies = (uint8_t *)realloc(replies, rlen + n + 8);
+        replies[rlen++] = 0x06;
+        put_mb32(replies, &rlen, (uint32_t)n);
+        memcpy(replies + rlen, p, n);
+        rlen += n;
+        free(p);
+    }
+    vr_wsession_free(&vs);
+    m.in = replies; m.inlen = rlen; m.inpos = 0;
+    vr_event gone = {.kind = VR_EV_KILLED, .code = 11};
+    on_target_event(s, &gone);
+    free(replies);
+    s->closed = 0;
+    env_t *ge;
+    int gn = split_nmf(m.out, m.outlen, &ge);
+    shape_set *gs = (shape_set *)calloc(1, sizeof(shape_set));
+    int nthread_exit = 0, nproc_exit = 0, exit_ok = 1;
+    vr_rsession grs = {0};
+    for (int i = 0; i < gn; i++) {
+        vr_arena ga = {0};
+        const char *err;
+        vr_node *root = vr_parse(&grs, &ga, ge[i].data, ge[i].len, &err);
+        vr_node *req = vr_find(root ? body_of(root) : NULL, "Request");
+        for (vr_node *o = req ? req->child : NULL; o; o = o->next) {
+            if (!strcmp(o->name, "IDkmThreadExitNotification_OnThreadExit")) nthread_exit++;
+            if (!strcmp(o->name, "IDkmProcessExitNotification_OnProcessExit")) {
+                nproc_exit++;
+                exit_ok &= vr_get_int(vr_find(o, "ExitCode"), 0) == 0xC0000005;    // unsigned, as VS reads it
+            }
+        }
+        vr_arena_free(&ga);
+    }
+    vr_rsession_free(&grs);
+    callback_shapes(ge, gn, '>', gs);
+    for (int i = 0; i < gs->n; i++) exit_ok &= shape_has(g_real_shapes, gs->op[i], gs->sk[i]);
+    exit_ok &= nthread_exit == 2 && nproc_exit == 1 && s->nthreads == 0;
+    free(ge);
+    vr_log_quiet = 0;
+    printf("[4] changes (#%s): memory %d, registers %d, set next %d, freeze/thaw %d, "
+           "exception SourceId %d, exception events match real %d, crash exit %d\n",
+           c->key, mem_ok, reg_ok, sns_ok, susp_ok, src_ok, exc_ok, exit_ok);
+    vr_session_close(s);
+    free(m.out); free(s);
+    return mem_ok && reg_ok && sns_ok && susp_ok && src_ok && exc_ok && exit_ok;
+}
+
 int main(int argc, char **argv) {
     int ok = 1;
     vr_log_quiet = 1;
+    g_real_shapes = (shape_set *)calloc(1, sizeof(shape_set));
+    for (int a = 1; a < argc; a++) {
+        capture_t caps[16];
+        int n = load_hexlog(argv[a], caps, 16);
+        for (int i = 0; i < n; i++) callback_shapes(caps[i].e, caps[i].n, '>', g_real_shapes);
+    }
     for (int a = 1; a < argc; a++) {
         capture_t caps[16];
         int n = load_hexlog(argv[a], caps, 16);
@@ -595,6 +876,7 @@ int main(int argc, char **argv) {
             ok &= check_replay(&caps[i]);
             ok &= check_stack_walk(&caps[i]);
             ok &= check_event_shapes(&caps[i]);
+            ok &= check_changes(&caps[i]);
         }
     }
     printf(ok ? "PASS\n" : "FAIL\n");

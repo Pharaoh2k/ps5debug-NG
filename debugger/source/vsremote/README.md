@@ -16,7 +16,7 @@ Features was tested against a running game (Astro's Playroom).
 
 | Part | Tests |
 |---|---|
-| Protocol engine: framing, binary XML codec, session, ~60 operations | Host: four real msvsmon sessions re-encode byte-identically and replay without errors. |
+| Protocol engine: framing, binary XML codec, session, ~70 operations | Host: five real msvsmon sessions re-encode byte-identically and replay without errors. |
 | Shared debug core (`../dbgcore.c`), also used by the GDB stub | Console: breakpoints, watchpoints, stepping, interrupt races, detach. |
 | PS5 backend and server thread | Console, with VS 2026. |
 | DWARF call stacks and function names | Host: all 48 threads of a running game, recorded on the console, give the same frames, frame registers and names as the reference walk. |
@@ -99,6 +99,29 @@ client that can reach these ports. Only run it on a network you trust.
 - **Watch expressions on registers:** VS's expression bytecode
   (`ExecuteQuery`), covering register reads, constants and conversions.
 
+### Changing a stopped process
+- **Memory:** edits in the Memory window are written to the target. Writing
+  over one of our software breakpoints changes the byte it restores.
+- **Registers:** general purpose registers (and their 8/16/32-bit parts), RIP
+  and RFLAGS, for the top frame of a thread: in the Registers or Autos window
+  (type hex digits, without `0x`), or as an assignment in Watch, e.g.
+  `rip = 0x...`.
+- **Moving the instruction pointer:** edit RIP. VS does not offer Set Next
+  Statement for PS5 modules (it does for a Windows program without symbols,
+  so the cause is not known yet; possibly VS needs to read the module file,
+  which is on the console). The server handles the request should VS send
+  it.
+- **Freeze / Thaw** in the Threads window: a frozen thread stays suspended
+  through Continue and stepping until thawed; detaching thaws it.
+
+On a thread stopped inside a system call, RAX still holds the call number and
+the kernel restarts the call on resume, moving RIP back to the syscall
+instruction: changing RAX would make a different call (in testing, the game
+hit its own assertion), and a new RIP would be moved too. Such writes are
+refused (msvsmon allows them: Windows does not restart the call). To edit
+that thread's registers, Step Over (F10) first: the call completes, RAX holds
+its result, and the writes are allowed.
+
 ### Run control
 - **Break All** and **Continue**.
 - **Breakpoints** set in the Disassembly window or by address.
@@ -120,6 +143,31 @@ client that can reach these ports. Only run it on a network you trust.
 - **Return values** after Step Out are sent to VS. VS only displays them when
   it has symbols for the function, so with PS5 modules they stay hidden.
 
+### Crashes as exceptions
+A crash signal stops VS with its usual "Exception thrown" dialog, under the
+Win32 exception VS knows for it, so Exception Settings applies:
+
+| Signal | Shown as |
+|---|---|
+| SIGSEGV, SIGBUS | 0xC0000005 Access violation, with the faulting address |
+| SIGILL | 0xC000001D Illegal instruction |
+| SIGFPE | 0xC0000094 Integer division by zero, 0xC0000095 overflow, or the floating-point codes (0xC000008E-0xC0000093) |
+| SIGABRT | 0x40000015 Fatal application exit |
+| SIGSYS | 0xC000001C Invalid system service |
+
+- Exception Settings apply: "Exception thrown" when the code is set to break
+  when thrown (by default only access violations), else "Unhandled
+  exception" straight away, since the PS5 cannot tell whether the game
+  handles the signal. With neither, the signal goes to the game without
+  stopping.
+- **Continue** passes the signal to the game, as if no debugger were attached:
+  its own handler runs, or the game ends, and VS ends the session with the
+  crash's code (e.g. 0xC0000005). After moving RIP the signal is not passed
+  on.
+- Other signals (SIGUSR1, SIGALRM, SIGPIPE...) are passed to the game
+  without stopping. Stop signals (SIGSTOP, SIGTSTP...) are not passed on:
+  the stopped game would hang the session.
+
 ## Not supported yet
 
 These are things VS offers that vsremote does not implement yet, roughly in
@@ -127,10 +175,8 @@ order of usefulness:
 
 | Feature | What it needs |
 |---|---|
-| **Crashes as exceptions.** A SIGSEGV, SIGBUS or SIGILL currently shows as a plain break, without VS's "Exception thrown" dialog or the Exception Settings filters. | Map PS5 signals to VS exception events. The message shapes need a capture of a crashing Windows program. |
-| **Editing memory and registers** from the Memory and Registers windows, and **Set Next Statement**. | The write operations (memory, frame registers). dbgcore can already write both. Needs a capture of the requests. |
+| **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
 | **Modules and threads appearing while the target runs.** Today the lists are refreshed at each stop. | Report load/unload and thread create/exit while running, e.g. by polling the kernel lists. |
-| **Freeze / Thaw thread** in the Threads window. | Map to `PT_SUSPEND` / `PT_RESUME`; needs a capture. |
 | **Conditional breakpoints and hit counts.** | Verify what VS evaluates itself, and what it sends to the monitor, in disassembly-only debugging. |
 | **More than 4 breakpoints in system libraries.** | A safe way to patch a single process's view of a shared page. |
 | **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
@@ -189,7 +235,9 @@ cd test && make
   - every message decodes;
   - each callback matches one real msvsmon sent;
   - the stack walk conversation, the frames' register layout, and the
-    breakpoint, step, async break and return value events all match.
+    breakpoint, step, async break and return value events all match;
+  - memory and register writes, Set Next Statement and Freeze/Thaw reach the
+    target, and the exception events match real msvsmon's.
 
 - **unwind_test:** replays a case recorded on a console (the memory,
   registers, modules and exports one reference walk read, and the frames and

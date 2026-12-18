@@ -38,7 +38,7 @@ typedef struct vr_msg {
     const char *kind;           // body element name, "?" if none
     int       has_ltid;
     vr_uuid   ltid;
-    vr_node  *ops[512];         // children of <Request> / <Reply>
+    vr_node **ops;              // children of <Request> / <Reply> (VS batches 700+)
     int       nops;
 } vr_msg;
 
@@ -116,7 +116,9 @@ struct vr_session {
     vr_uuid     proc_uuid;
     struct { vr_module m; vr_uuid id; } modules[VR_MAX_MODULES];
     int         nmodules;
-    struct { int tid; vr_uuid id; } threads[VR_MAX_THREADS];
+    // top_ip / top_base: the top frame of the thread's last stack walk, which
+    // VS sends back with register writes and Set Next Statement.
+    struct { int tid; vr_uuid id; uint64_t top_ip, top_base; } threads[VR_MAX_THREADS];
     int         nthreads;
     vr_walk     walks[VR_MAX_WALKS];
     vr_vsobj    vsobjs[VR_MAX_VSOBJS];
@@ -125,6 +127,13 @@ struct vr_session {
     int         nbps;
     vr_step     step;
     int64_t     event_id;
+    int         cb_stop;        // <Stop> of the last SendStoppingEventsToIDE reply
+    vr_uuid     exc_source;     // SourceId of VS's Win32 exception triggers
+    // Exception Settings, as VS's triggers (stage bits: 0x01 break when
+    // thrown, 0x20 when unhandled).  Later triggers for the same code win.
+    struct { uint32_t code; uint8_t stage; } exc_codes[512];
+    int         nexc_codes;
+    int         exc_win32_stage, exc_global_stage;   // -1: none
 };
 
 // Lifecycle.  run() returns when VS closes the session; close() detaches.
@@ -151,6 +160,7 @@ void  vr_reply(vr_session *s, vr_msg *msg, vr_result *results);
 void  vr_write_runtime_ref(vr_session *s, vr_writer *w);
 void  vr_write_thread_ref(vr_session *s, vr_writer *w, const vr_uuid *thread);
 void  vr_write_native_address(vr_session *s, vr_writer *w, uint64_t ip);
+void  vr_write_instruction_address(vr_session *s, vr_writer *w, uint64_t ip);
 void  vr_write_system_information(vr_writer *w);
 
 // Values from decoded nodes.

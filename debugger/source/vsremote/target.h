@@ -34,7 +34,8 @@ typedef struct {
 // General registers, FreeBSD/amd64 naming, GP order rax rbx rcx rdx rsi rdi
 // rbp rsp r8..r15 (the order of CodeView ids 328..343).
 enum { VR_RAX, VR_RBX, VR_RCX, VR_RDX, VR_RSI, VR_RDI, VR_RBP, VR_RSP,
-       VR_R8, VR_R9, VR_R10, VR_R11, VR_R12, VR_R13, VR_R14, VR_R15, VR_NGP };
+       VR_R8, VR_R9, VR_R10, VR_R11, VR_R12, VR_R13, VR_R14, VR_R15, VR_NGP,
+       VR_RIP = VR_NGP, VR_RFLAGS };       // set_register only
 
 typedef struct {
     uint64_t gp[VR_NGP];
@@ -69,6 +70,10 @@ typedef struct {
     vr_stop_reason reason;
     uint64_t       addr;                // breakpoint / watchpoint address, 0 if none
     int            code;                // exit code or signal for EXITED / KILLED
+    // VR_STOP_SIGNAL: a fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+    // SIGSYS) at ip; resuming delivers it to the target unless ip changed.
+    int            sig_code;            // siginfo si_code
+    uint64_t       fault_addr, ip;      // siginfo si_addr; rip at the stop
 } vr_event;
 
 typedef struct { uint8_t b[16]; } vr_uuid;
@@ -98,6 +103,15 @@ typedef struct {
     // Opaque bytes identifying the stack's state (changes on every stop).
     size_t (*stack_token)(vr_target *t, int pid, int tid, uint8_t *out, size_t max);
     int  (*read_memory)(vr_target *t, int pid, uint64_t addr, void *buf, size_t n);  // 0 = all read
+    // Optional: as many bytes as can be read from addr on (a prefix).
+    size_t (*read_memory_prefix)(vr_target *t, int pid, uint64_t addr, void *buf, size_t n);
+
+    // Changes (stopped target).  0 = ok.
+    int  (*write_memory)(vr_target *t, int pid, uint64_t addr, const void *buf, size_t n);
+    int  (*set_register)(vr_target *t, int pid, int tid, int reg, uint64_t value);  // VR_RAX..VR_RFLAGS
+    // Freeze / thaw: delta +1 / -1 changes the thread's suspension count, 0
+    // reads it.  Returns the count before the call, or -1.
+    int  (*suspend)(vr_target *t, int pid, int tid, int delta);
 
     // Optional (may be NULL): names and function starts.
     int  (*describe)(vr_target *t, int pid, uint64_t ip, char *out, size_t max);   // 1 = named

@@ -17,6 +17,14 @@ typedef struct {
     fake_bp   bps[FAKE_MAX_BPS], wps[FAKE_MAX_BPS];
     int       nbps, nwps;
     uint64_t  rbx_override;     // tests: change the registers (and so the stack hash)
+    // Recorded changes, for the tests.
+    uint64_t  wrote_addr;
+    uint8_t   wrote[64];
+    size_t    nwrote;
+    int       set_tid, set_reg;
+    uint64_t  set_value;
+    struct { int tid, count; } susp[8];
+    int       nsusp;
 } fake_target;
 
 void fake_target_init(fake_target *f);

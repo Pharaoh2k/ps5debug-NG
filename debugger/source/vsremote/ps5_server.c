@@ -96,12 +96,28 @@ typedef struct {
     int (*busy)(vr_target *t);      // the target is running: poll it often
 } conn;
 
+// A signal interrupts a blocked socket call: e.g. SIGCHLD when the debugged
+// process ends (the payload's process is its tracer).  Retry those.
 static long c_recv(void *ctx, void *buf, size_t n) {
-    return sceNetRecv(((conn *)ctx)->fd, buf, n, 0);
+    for (;;) {
+        int r = sceNetRecv(((conn *)ctx)->fd, buf, n, 0);
+        if (r >= 0) return r;
+        int err = *sceNetErrnoLoc();
+        if (err == EINTR) continue;
+        vr_log("  [CONN] recv failed (errno %d)", err);
+        return r;
+    }
 }
 
 static long c_send(void *ctx, const void *buf, size_t n) {
-    return sceNetSend(((conn *)ctx)->fd, buf, n, 0);
+    for (;;) {
+        int r = sceNetSend(((conn *)ctx)->fd, buf, n, 0);
+        if (r >= 0) return r;
+        int err = *sceNetErrnoLoc();
+        if (err == EINTR) continue;
+        vr_log("  [CONN] send failed (errno %d)", err);
+        return r;
+    }
 }
 
 // Readable socket, or a timeout so the session polls the target: every

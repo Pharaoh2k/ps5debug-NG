@@ -144,7 +144,18 @@ int sw_walk(sw_ctx *c, const uint64_t gp[VR_NGP], uint64_t rip, vr_frame *out, i
             f->gp[i] = (cur.valid & (1u << d)) ? cur.r[d] : 0;
         }
         int top = n == 0;
-        int got = unwind_cfi(c, &cur, top, &caller);
+        int got = -1;
+        uint64_t ret;
+        if (top && !sw_module_at(c, cur.r[DW_RA])
+            && c->read(c->read_ctx, cur.r[DW_RSP], &ret, 8) == 0 && sw_module_at(c, ret)) {
+            // Stopped outside every module (a call through a bad pointer, as
+            // msvsmon shows it): the return address is on top of the stack.
+            caller = cur;
+            caller.r[DW_RA] = ret;
+            caller.r[DW_RSP] = cur.r[DW_RSP] + 8;
+            got = 1;
+        }
+        if (got < 0) got = unwind_cfi(c, &cur, top, &caller);
         if (got < 0) got = unwind_fp(c, &cur, top, &caller);
         uint64_t size = got > 0 ? caller.r[DW_RSP] - cur.r[DW_RSP] : 0;
         n++;

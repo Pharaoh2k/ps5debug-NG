@@ -107,7 +107,10 @@ static vr_msg *recv_msg(vr_session *s) {
         m->has_ltid = vr_get_uuid(vr_path(m->body, "Header", "LogicalThreadId", NULL), &m->ltid) == 0;
         vr_node *lst = vr_find(m->body, "Request");
         if (!lst) lst = vr_find(m->body, "Reply");
-        for (vr_node *c = lst ? lst->child : NULL; c && m->nops < (int)(sizeof(m->ops) / sizeof(m->ops[0])); c = c->next)
+        int count = 0;
+        for (vr_node *c = lst ? lst->child : NULL; c; c = c->next) count++;
+        m->ops = count ? (vr_node **)vr_arena_alloc(&m->arena, sizeof(vr_node *) * (size_t)count) : NULL;
+        for (vr_node *c = lst ? lst->child : NULL; c && m->ops; c = c->next)
             m->ops[m->nops++] = c;
     }
     vr_log("  <- %s lt=..%06x %s%s", m->kind, m->has_ltid ? uuid_tail(&m->ltid) : 0,
@@ -194,6 +197,7 @@ int vr_callback(vr_session *s, const char *op_name,
     vr_w_end(&w, 5);            // op, Request, DuplexCallbackRequestType, s:Body, s:Envelope
     if (send_writer(s, &w)) return -1;
     vr_log("  -> DuplexCallbackRequest %s", op_name);
+    s->cb_stop = 1;
     for (;;) {                  // pump: VS serves the callback, possibly asking us things first
         vr_msg *m = recv_msg(s);
         if (!m) {
@@ -205,6 +209,8 @@ int vr_callback(vr_session *s, const char *op_name,
             if (m->nops && strcmp(m->ops[0]->name, "StatusCode") == 0) {
                 int64_t st = vr_get_int(m->ops[0], 0);
                 if (st) vr_log("  [WARN] VS returned %#010x for %s", (unsigned)st, op_name);
+            } else if (m->nops && vr_find(m->ops[0], "Stop")) {
+                s->cb_stop = vr_get_bool(vr_find(m->ops[0], "Stop"), 1);
             }
             msg_free(m);
             return 0;
@@ -392,6 +398,21 @@ void vr_write_thread_ref(vr_session *s, vr_writer *w, const vr_uuid *thread) {
     vr_w_end(w, 1);
 }
 
+// The InstructionAddress choice: native (in a module), else unknown (only the
+// runtime and the instruction pointer, as msvsmon writes a fault outside
+// every module).
+void vr_write_instruction_address(vr_session *s, vr_writer *w, uint64_t ip) {
+    if (vr_module_for(s, ip, NULL, NULL)) {
+        vr_w_start(w, "DkmNativeInstructionAddress");
+        vr_write_native_address(s, w, ip);
+    } else {
+        vr_w_start(w, "DkmUnknownInstructionAddress");
+        vr_w_start(w, "RuntimeInstance"); vr_write_runtime_ref(s, w); vr_w_end(w, 1);
+        vr_w_start(w, "CPUInstruction"); vr_w_leaf_u64(w, "InstructionPointer", ip); vr_w_end(w, 1);
+    }
+    vr_w_end(w, 1);
+}
+
 void vr_write_native_address(vr_session *s, vr_writer *w, uint64_t ip) {
     vr_module *m = NULL;
     vr_uuid *mid = NULL;
@@ -534,6 +555,7 @@ static void cb_thread_create(vr_session *s, const vr_thread *t) {
     if (s->nthreads == VR_MAX_THREADS) return;
     thread_ctx tc = {t, {{0}}};
     uuid_rand(&tc.id);
+    memset(&s->threads[s->nthreads], 0, sizeof(s->threads[0]));
     s->threads[s->nthreads].tid = t->tid;
     s->threads[s->nthreads].id = tc.id;
     s->nthreads++;
@@ -545,7 +567,7 @@ typedef struct { vr_uuid id; int exit_code; } exit_ctx;
 static void fill_thread_exit(vr_session *s, vr_writer *w, void *ctx) {
     exit_ctx *ec = (exit_ctx *)ctx;
     vr_write_thread_ref(s, w, &ec->id);
-    vr_w_leaf_int(w, "ExitCode", ec->exit_code);
+    vr_w_leaf_int(w, "ExitCode", (uint32_t)ec->exit_code);   // a UInt32 for VS (0xC0000005, not negative)
 }
 
 static void cb_thread_exit(vr_session *s, int index, int exit_code) {
@@ -573,7 +595,7 @@ static void fill_process_exit(vr_session *s, vr_writer *w, void *ctx) {
     // INFERRED from OnThreadExit (seen in the capture) and the Concord
     // IDkmProcessExitNotification signature; VS accepts it and finishes detach.
     vr_w_leaf_uuid(w, "Process", s->proc_uuid.b);
-    vr_w_leaf_int(w, "ExitCode", *(int *)ctx);
+    vr_w_leaf_int(w, "ExitCode", (uint32_t)*(int *)ctx);
 }
 
 static void free_walks(vr_session *s) {
@@ -774,13 +796,162 @@ static void cb_async_break_complete(vr_session *s, vr_uuid *thread) {
     cb_stopping_event(s, "XapiAsyncBreakCompleteEvent", fill_async_break, thread);
 }
 
+// ---- crashes as Win32 exceptions ---------------------------------------------------------
+//
+// A fault signal is reported as the Win32 exception VS knows for it, as
+// VS's Exception Settings (its triggers) ask: "thrown" if set to break when
+// thrown; else, since the PS5 cannot tell whether the game handles the
+// signal, "unhandled" at once, as Windows would after finding no handler.
+// Neither: the signal is passed on without stopping.  Resuming delivers it.
+
+enum { STAGE_THROWN = 0x41, STAGE_UNHANDLED = 0x60 };
+
+typedef struct {
+    const vr_event *ev;
+    vr_uuid  thread;
+    uint32_t code;
+    int      stage, has_params;
+    char     what[160];
+} exc_ctx;
+
+static void exception_code(const vr_event *ev, exc_ctx *x) {
+    unsigned long long a = (unsigned long long)ev->fault_addr;
+    switch (ev->sig) {
+        case 11: x->code = 0xC0000005; x->has_params = 1;
+                 snprintf(x->what, sizeof(x->what), "Access violation %s location 0x%016llX (SIGSEGV)",
+                          ev->fault_addr == ev->ip ? "executing" : "accessing", a);
+                 break;
+        case 10: x->code = 0xC0000005; x->has_params = 1;
+                 if (ev->sig_code == 3 && ev->fault_addr == ev->ip)    // BUS_OBJERR at rip: a #GP
+                     snprintf(x->what, sizeof(x->what), "Access violation: general protection fault (SIGBUS)");
+                 else
+                     snprintf(x->what, sizeof(x->what), "Access violation (SIGBUS, address 0x%016llX)", a);
+                 break;
+        case 4:  x->code = 0xC000001D; snprintf(x->what, sizeof(x->what), "Illegal Instruction (SIGILL)"); break;
+        case 6:  x->code = 0x40000015; snprintf(x->what, sizeof(x->what), "Fatal application exit (SIGABRT: abort called)"); break;
+        case 12: x->code = 0xC000001C; snprintf(x->what, sizeof(x->what), "Invalid system service (SIGSYS)"); break;
+        default: {                                                   // SIGFPE, by si_code
+            static const struct { int code; uint32_t status; const char *text; } k[] = {
+                {1, 0xC0000095, "Integer overflow"}, {2, 0xC0000094, "Integer division by zero"},
+                {3, 0xC000008E, "Floating-point division by zero"}, {4, 0xC0000091, "Floating-point overflow"},
+                {5, 0xC0000093, "Floating-point underflow"}, {6, 0xC000008F, "Floating-point inexact result"},
+                {7, 0xC0000090, "Floating-point invalid operation"},
+            };
+            x->code = 0xC0000090;
+            const char *text = "Floating-point exception";
+            for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+                if (k[i].code == ev->sig_code) { x->code = k[i].status; text = k[i].text; }
+            snprintf(x->what, sizeof(x->what), "%s (SIGFPE)", text);
+        }
+    }
+}
+
+static void fill_exception(vr_session *s, vr_writer *w, void *ctx) {
+    exc_ctx *x = (exc_ctx *)ctx;
+    const vr_event *ev = x->ev;
+    vr_w_start(w, "Hit");
+    vr_w_start(w, "Exception");
+    vr_w_start(w, "DkmWin32ExceptionInformation");
+    vr_w_start(w, "RuntimeInstance"); vr_write_runtime_ref(s, w); vr_w_end(w, 1);
+    vr_write_thread_ref(s, w, &x->thread);
+    vr_w_start(w, "InstructionAddress");
+    vr_write_instruction_address(s, w, ev->ip);
+    vr_w_end(w, 1);
+    vr_w_leaf_int(w, "Code", x->code);
+    vr_w_leaf_int(w, "ProcessingStage", x->stage);
+    vr_w_leaf_int(w, "ExceptionFlags", 0);
+    vr_w_leaf_int(w, "ParentExceptionRecordAddress", 0);
+    vr_w_leaf_u64(w, "Address", ev->ip);
+    if (x->has_params) {                         // access violation: (access kind, address)
+        uint8_t p[16] = {0};
+        p[0] = ev->fault_addr == ev->ip ? 8 : 0;   // 8: execute (DEP); read/write unknown -> 0
+        for (int i = 0; i < 8; i++) p[8 + i] = (uint8_t)(ev->fault_addr >> (8 * i));
+        vr_w_leaf_bytes(w, "ExceptionParameters", p, 16);
+    } else {
+        vr_w_empty(w, "ExceptionParameters");
+    }
+    vr_w_end(w, 2);                              // DkmWin32ExceptionInformation, Exception
+    vr_module *m = NULL;
+    vr_module_for(s, ev->ip, &m, NULL);
+    char desc[1024], where[300] = "";
+    if (m) snprintf(where, sizeof(where), " (%s)", m->name);     // msvsmon omits it outside modules
+    snprintf(desc, sizeof(desc), "%s at 0x%016llX%s in %s: 0x%08X: %s.",
+             x->stage == STAGE_THROWN ? "Exception thrown" : "Unhandled exception",
+             (unsigned long long)ev->ip, where, s->proc.name, (unsigned)x->code, x->what);
+    vr_w_leaf_str(w, "Description", desc);
+    vr_w_null(w, "RestrictedErrorDescription");
+    vr_w_null(w, "CapabilitySid");
+    vr_w_null(w, "RestrictedReference");
+    vr_w_empty(w, "AdditionalInformation");
+    vr_w_leaf_uuid(w, "SourceId", s->exc_source.b);
+    vr_w_null(w, "StackTrace");
+    vr_w_null(w, "ExceptionConditionInfo");
+    vr_w_end(w, 1);                              // Hit
+}
+
+// Exception Settings for a Win32 code: its code trigger, else the Win32
+// category's, else the global one, else "break when unhandled".
+static int exception_stage(vr_session *s, uint32_t code) {
+    for (int i = 0; i < s->nexc_codes; i++)
+        if (s->exc_codes[i].code == code) return s->exc_codes[i].stage;
+    if (s->exc_win32_stage >= 0) return s->exc_win32_stage;
+    if (s->exc_global_stage >= 0) return s->exc_global_stage;
+    return 0x20;
+}
+
+static void cb_exception(vr_session *s, const vr_event *ev, const vr_uuid *thread) {
+    exc_ctx x;
+    memset(&x, 0, sizeof(x));
+    x.ev = ev;
+    x.thread = *thread;
+    exception_code(ev, &x);
+    int settings = exception_stage(s, x.code);
+    vr_log("  [EXC] signal %d (code %d, address %#llx) on thread %#x at %#llx -> 0x%08X (settings %#x)",
+           ev->sig, ev->sig_code, (unsigned long long)ev->fault_addr, ev->tid,
+           (unsigned long long)ev->ip, (unsigned)x.code, settings);
+    if (settings & 0x01) {                       // break when thrown
+        x.stage = STAGE_THROWN;
+        cb_stopping_event(s, "XapiExceptionTriggerHitEvent", fill_exception, &x);
+        if (s->cb_stop || s->closed) return;
+    }
+    if (!(settings & 0x20)) {                    // not even when unhandled
+        vr_log("  [EXC] Exception Settings do not break on it; passing the signal on");
+        s->target->ops->resume(s->target, s->proc.pid);
+        return;
+    }
+    x.stage = STAGE_UNHANDLED;
+    cb_stopping_event(s, "XapiExceptionTriggerHitEvent", fill_exception, &x);
+    if (s->cb_stop || s->closed) return;
+    vr_log("  [EXC] VS does not stop for it; passing the signal on");
+    s->target->ops->resume(s->target, s->proc.pid);
+}
+
 static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t addr);
 
 static void on_target_event(vr_session *s, const vr_event *ev) {
     if (!s->attached) return;
     if (ev->kind != VR_EV_STOPPED) {
         s->step.active = 0;
-        vr_job_process_gone(s, ev->kind == VR_EV_EXITED ? ev->code : -1);
+        // As msvsmon when a process ends on its own: every thread's exit,
+        // then the process's, with the exit code (a crash's: its Win32 code).
+        int code = ev->code;
+        if (ev->kind == VR_EV_KILLED) {
+            static const struct { int sig; uint32_t status; } k[] = {
+                {11, 0xC0000005}, {10, 0xC0000005}, {4, 0xC000001D}, {8, 0xC0000090},
+                {6, 0x40000015}, {12, 0xC000001C},
+            };
+            code = 128 + ev->code;
+            for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+                if (k[i].sig == ev->code) code = (int)k[i].status;
+        }
+        vr_uuid main_id;
+        int has_main = main_thread_uuid(s, &main_id) == 0;
+        for (int pass = 0; pass < 2 && !s->closed; pass++)          // the main thread last
+            for (int i = s->nthreads - 1; i >= 0 && !s->closed; i--) {
+                int is_main = has_main && uuid_eq(&s->threads[i].id, &main_id);
+                if (is_main == (pass == 1)) cb_thread_exit(s, i, code);
+            }
+        vr_job_process_gone(s, code);
         return;
     }
     if (s->step.active && step_event(s, ev->tid, ev->reason, ev->addr))
@@ -791,6 +962,8 @@ static void on_target_event(vr_session *s, const vr_event *ev) {
         memset(&thread, 0, sizeof(thread));
     if (user_breakpoint(s, ev->reason, ev->addr, &bp)) {
         cb_breakpoint_hit(s, &bp, &thread);
+    } else if (ev->reason == VR_STOP_SIGNAL) {
+        cb_exception(s, ev, &thread);
     } else {
         if (!ev->requested && ev->reason != VR_STOP_INTERRUPT)
             vr_log("  [TODO] stop reason %d (signal %d) on thread %#x at %#llx reported as a break",
@@ -976,6 +1149,7 @@ void vr_job_post_attach(vr_session *s, intptr_t unused) {
 
 void vr_session_init(vr_session *s, vr_io *io, vr_target *t, int conn_id) {
     memset(s, 0, sizeof(*s));
+    s->exc_win32_stage = s->exc_global_stage = -1;
     s->io = io;
     s->nmf.io = io;
     s->target = t;
