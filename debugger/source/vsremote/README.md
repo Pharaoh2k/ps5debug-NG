@@ -41,8 +41,8 @@ and at least `nid` and `name` columns) to `/data/ps5debug-ng/nids.csv` on the
 console, and call stacks show `libkernel.sprx!sceKernelUsleep+0x4b`. Without
 the file, exports show their raw NID instead. vsremote does not ship a NID
 database. The file is read once per attach, when VS first asks for a name,
-keeping only the NIDs the process exports: with a 26 MB database that makes
-the first break after attaching about 2 s slower.
+keeping only the NIDs the process exports: a 26 MB database (200,000 names)
+takes about 60 ms on the console.
 
 **Network.** What the payload listens on for VS:
 
@@ -106,11 +106,10 @@ client that can reach these ports. Only run it on a network you trust.
   and RFLAGS, for the top frame of a thread: in the Registers or Autos window
   (type hex digits, without `0x`), or as an assignment in Watch, e.g.
   `rip = 0x...`.
-- **Moving the instruction pointer:** edit RIP. VS does not offer Set Next
-  Statement for PS5 modules (it does for a Windows program without symbols,
-  so the cause is not known yet; possibly VS needs to read the module file,
-  which is on the console). The server handles the request should VS send
-  it.
+- **Set Next Statement:** click the target instruction in the Disassembly
+  window, then press **Ctrl+Shift+F10**. The Disassembly window's context
+  menu item often does nothing, on Windows targets too: it is a VS quirk,
+  the request never leaves VS. Editing RIP works as well.
 - **Freeze / Thaw** in the Threads window: a frozen thread stays suspended
   through Continue and stepping until thawed; detaching thaws it.
 
@@ -137,6 +136,16 @@ its result, and the writes are allowed.
   - A `syscall` instruction is stepped by letting the process run until the
     call returns, so a blocking system call doesn't hang the step.
   - Other threads are held during a single step.
+- **Conditions and hit counts** on breakpoints (right-click > Conditions),
+  evaluated on the console as msvsmon does: hit count =, >= or a multiple of
+  N; conditional expressions "is true" or "when changed" over registers,
+  memory reads, comparisons, arithmetic and bit operations (e.g.
+  `rax == 0`, `*(int *)rbx > 5`). A breakpoint whose condition is false still
+  stops the game briefly at every hit.
+- **Tracepoints** (right-click > Actions): a message in the Output window,
+  e.g. `{$TID} r13={r13} value={*(int *)(r13 + 0x168)}`, and the game goes
+  on. VS formats the message itself; the game stops briefly at every hit, so
+  a tracepoint on hot code slows it down. Break All works while they print.
 - **Data breakpoints** (Debug > New Breakpoint > Data Breakpoint): hardware
   watchpoints of 1, 2, 4 or 8 bytes, naturally aligned. The target stops on
   the thread that wrote the value, right after the writing instruction.
@@ -175,13 +184,13 @@ order of usefulness:
 
 | Feature | What it needs |
 |---|---|
-| **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
 | **Modules and threads appearing while the target runs.** Today the lists are refreshed at each stop. | Report load/unload and thread create/exit while running, e.g. by polling the kernel lists. |
-| **Conditional breakpoints and hit counts.** | Verify what VS evaluates itself, and what it sends to the monitor, in disassembly-only debugging. |
+| **"Unhandled" only when it is.** A crash VS is not set to break on when thrown is reported as unhandled without checking whether the game handles the signal. | Read the game's signal handlers (the kernel's per-process signal actions). |
+| **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
 | **More than 4 breakpoints in system libraries.** | A safe way to patch a single process's view of a shared page. |
-| **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
 | **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
-| **Symbols and source-level debugging.** | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |
+| **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
+| **Symbols and source-level debugging**, and return values after Step Out (VS shows them only with symbols). | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |
 | **Diagnostic Tools window** (CPU and memory graphs). | Refused on purpose: VS tries to deploy a Windows collector DLL. |
 | **Authentication / encryption.** | Only "No Authentication" is supported. |
 | **Several processes at once.** | One debug session payload-wide today. |

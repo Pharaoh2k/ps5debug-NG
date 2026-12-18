@@ -474,6 +474,7 @@ static vr_result h_attach(vr_session *s, vr_node *op, vr_msg *m) {
 }
 
 static vr_result h_async_break(vr_session *s, vr_node *op, vr_msg *m) {
+    s->break_tries = 0;
     if (s->attached) s->target->ops->stop(s->target, s->proc.pid);   // the stop event follows
     return vr_status(VR_S_OK);
 }
@@ -495,6 +496,7 @@ static vr_result h_continue(vr_session *s, vr_node *op, vr_msg *m) {
     }
     vr_log("  [STATE] continue");
     s->target->ops->resume(s->target, s->proc.pid);
+    if (s->break_pending) s->target->ops->stop(s->target, s->proc.pid);   // the waiting Break All
     return vr_status(VR_S_OK);
 }
 
@@ -601,18 +603,49 @@ static vr_result h_terminate_running(vr_session *s, vr_node *op, vr_msg *m) {
     return vr_status(VR_S_OK);
 }
 
-// ---- ExecuteQuery: VS's compiled inspection IL -----------------------------------------
+// ---- VS's compiled inspection IL ---------------------------------------------------------
 //
-// VS compiles expressions it needs evaluated monitor-side (a data breakpoint's
-// address, a register in Watch) into a small stack program.  Seen so far:
-// PushConstant, RegisterRead (from the frame registers sent with the query),
-// Convert and ReturnTop; each ReturnTop yields one Results entry naming the
-// instruction that produced the value (SourceId).
+// VS compiles expressions it needs evaluated monitor-side into a small stack
+// program: in ExecuteQuery (a data breakpoint's address, Watch on registers,
+// assignments) and as breakpoint conditions.  A program is compiled once
+// into il_ins (so a condition outlives its message) and run against a
+// register source: the frame registers sent with a query, or the live
+// registers of the thread at a breakpoint.  Types follow
+// DkmPrimitiveObjectType (Int8..UInt64, Float, Double); comparisons push an
+// Int32 0/1.  Each ReturnTop yields a result naming its instruction.
+
+static int top_frame_thread(vr_session *s, vr_node *frame);
+static int cv_writable(int64_t id, int *reg, size_t *off, size_t *size);
+static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n);
+
+enum { IL_PUSH, IL_REG_READ, IL_REG_WRITE, IL_CONVERT, IL_CMP_EQ, IL_CMP_NE, IL_CMP_LT, IL_CMP_LE,
+       IL_CMP_GT, IL_CMP_GE, IL_ADD, IL_SUB, IL_MUL, IL_DIV, IL_REM, IL_AND, IL_OR, IL_XOR, IL_SHL,
+       IL_SHR, IL_NOT, IL_IS_TRUE, IL_IS_FALSE, IL_MEM_READ, IL_JUMP, IL_JUMP_FALSE, IL_JUMP_TRUE,
+       IL_DUP, IL_POP, IL_LOAD, IL_SAVE, IL_RETURN };
+
+static const struct { const char *name; uint8_t op; } k_il_ops[] = {
+    {"DkmILPushConstant", IL_PUSH}, {"DkmILRegisterRead", IL_REG_READ},
+    {"DkmILRegisterWrite", IL_REG_WRITE}, {"DkmILConvert", IL_CONVERT},
+    {"DkmILCompareEqual", IL_CMP_EQ}, {"DkmILCompareNotEqual", IL_CMP_NE},
+    {"DkmILCompareLessThan", IL_CMP_LT}, {"DkmILCompareLessThanOrEqual", IL_CMP_LE},
+    {"DkmILCompareGreaterThan", IL_CMP_GT}, {"DkmILCompareGreaterThanOrEqual", IL_CMP_GE},
+    {"DkmILAdd", IL_ADD}, {"DkmILSubtract", IL_SUB}, {"DkmILMultiply", IL_MUL},
+    {"DkmILDivide", IL_DIV}, {"DkmILRemainder", IL_REM}, {"DkmILBitAnd", IL_AND},
+    {"DkmILBitOr", IL_OR}, {"DkmILBitXor", IL_XOR}, {"DkmILBitShiftLeft", IL_SHL},
+    {"DkmILBitShiftRight", IL_SHR}, {"DkmILBitNot", IL_NOT}, {"DkmILIsTrue", IL_IS_TRUE},
+    {"DkmILIsFalse", IL_IS_FALSE}, {"DkmILMemoryRead", IL_MEM_READ}, {"DkmILJump", IL_JUMP},
+    {"DkmILJumpIfFalse", IL_JUMP_FALSE}, {"DkmILJumpIfTrue", IL_JUMP_TRUE},
+    {"DkmILDuplicateTop", IL_DUP}, {"DkmILPop", IL_POP}, {"DkmILLoad", IL_LOAD},
+    {"DkmILSave", IL_SAVE}, {"DkmILReturnTop", IL_RETURN},
+};
 
 typedef struct { vr_uuid source; uint8_t bytes[16]; size_t n; } il_value;
 typedef struct { il_value results[8]; int nresults; } il_ctx;
 
-// DkmILConvert type codes 0..7: Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64.
+// Register source: the value of CodeView register id, as bytes.  1 = found.
+typedef int (*il_reg_fn)(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t *n);
+
+// DkmPrimitiveObjectType 0..7: Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64.
 static int il_type(int64_t t, size_t *size, int *is_signed) {
     if (t < 0 || t > 7) return 0;
     *size = (size_t)1 << (t / 2);
@@ -631,11 +664,263 @@ static int cv_subreg(int64_t id, int *full, size_t *off, size_t *size) {
     return 0;
 }
 
+// (vr_node *) of a <DkmCompiledILInspectionQuery> -> prog.  0 = every
+// instruction known (the caller then never meets an unsupported one later).
+static int il_compile(vr_node *query, il_ins *prog, int max, int *n) {
+    *n = 0;
+    for (vr_node *group = query ? query->child : NULL; group; group = group->next) {
+        if (strcmp(group->name, "Instructions") != 0) continue;
+        for (vr_node *x = group->child; x; x = x->next) {
+            size_t k = 0;
+            while (k < sizeof(k_il_ops) / sizeof(k_il_ops[0]) && strcmp(k_il_ops[k].name, x->name)) k++;
+            if (k == sizeof(k_il_ops) / sizeof(k_il_ops[0]) || *n == max) {
+                vr_log("  [TODO] IL instruction %s not supported", x->name);
+                return -1;
+            }
+            il_ins *in = &prog[(*n)++];
+            memset(in, 0, sizeof(*in));
+            in->op = k_il_ops[k].op;
+            vr_get_uuid(vr_find(x, "UniqueId"), &in->id);
+            in->type = (uint8_t)vr_get_int(vr_find(x, "Type"), vr_get_int(vr_find(x, "OriginalType"), 0));
+            in->type2 = (uint8_t)vr_get_int(vr_find(x, "TargetType"), 0);
+            in->arg = vr_get_int(vr_find(x, "RegisterId"), 0);
+            if (in->op == IL_MEM_READ) in->arg = vr_get_int(vr_find(x, "Size"), 0);
+            if (in->op == IL_JUMP || in->op == IL_JUMP_FALSE || in->op == IL_JUMP_TRUE) in->arg = vr_get_int(vr_find(x, "Target"), -1);
+            if (in->op == IL_LOAD || in->op == IL_SAVE) in->arg = vr_get_int(vr_find(x, "Index"), -1);
+            if (in->op == IL_PUSH) {
+                vr_node *v = vr_find(x, "Value");
+                if (!v || v->value.len > 16) return -1;
+                in->n = (uint8_t)v->value.len;
+                memcpy(in->bytes, v->value.data, v->value.len);
+            }
+            if ((in->op >= IL_CMP_EQ && in->op <= IL_IS_FALSE && in->type > 9)
+                || (in->op == IL_CONVERT && (in->type > 7 || in->type2 > 7))
+                || (in->op == IL_MEM_READ && (in->arg <= 0 || in->arg > 16))) {
+                vr_log("  [TODO] IL %s with type %u/%u not supported", x->name, in->type, in->type2);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint64_t il_u64(const il_value *v) {
+    uint64_t x = 0;
+    for (size_t i = 0; i < v->n && i < 8; i++) x |= (uint64_t)v->bytes[i] << (8 * i);
+    return x;
+}
+
+static void il_set(il_value *v, uint64_t x, size_t n) {
+    memset(v->bytes, 0, sizeof(v->bytes));
+    v->n = n;
+    for (size_t i = 0; i < n && i < 8; i++) v->bytes[i] = (uint8_t)(x >> (8 * i));
+}
+
+// Integer of type t (sign-extended when signed), or a double for Float/Double.
+static int64_t il_int(const il_value *v, int t) {
+    size_t size;
+    int sgn;
+    uint64_t x = il_u64(v);
+    if (il_type(t, &size, &sgn) && size < 8) {
+        x &= (1ULL << (8 * size)) - 1;
+        if (sgn && (x >> (8 * size - 1)) & 1) x |= ~0ULL << (8 * size);
+    }
+    return (int64_t)x;
+}
+
+static double il_dbl(const il_value *v, int t) {
+    if (t == 8) { float f; memcpy(&f, v->bytes, 4); return f; }
+    double d; memcpy(&d, v->bytes, 8); return d;
+}
+
+// Run prog.  write: registers may be written (ExecuteQuery), else
+// RegisterWrite fails.  0 = ok, 1 = unsupported here, -1 = failed.
+static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void *reg_ctx, int write_tid,
+                  il_ctx *out) {
+    il_value stack[16], locals[8];
+    int sp = 0, steps = 0;
+    memset(locals, 0, sizeof(locals));
+    for (int pc = 0; pc < n; pc++) {
+        const il_ins *in = &prog[pc];
+        if (++steps > 4096) return -1;                                   // a loop
+        switch (in->op) {
+        case IL_PUSH:
+            if (sp == 16) return -1;
+            stack[sp].source = in->id; stack[sp].n = in->n;
+            memset(stack[sp].bytes, 0, 16); memcpy(stack[sp].bytes, in->bytes, in->n);
+            sp++;
+            break;
+        case IL_REG_READ: {
+            if (sp == 16) return -1;
+            size_t len = 0;
+            if (!reg(s, reg_ctx, in->arg, stack[sp].bytes, &len)) {
+                vr_log("  [TODO] IL: register %lld not available", (long long)in->arg);
+                return 1;
+            }
+            stack[sp].source = in->id; stack[sp].n = len;
+            sp++;
+            break;
+        }
+        case IL_REG_WRITE: {
+            if (!sp || write_tid < 0) return 1;
+            il_value *v = &stack[--sp];
+            int rc = write_register(s, write_tid, in->arg, v->bytes, v->n);
+            if (rc) return rc > 0 ? 1 : -1;
+            break;
+        }
+        case IL_CONVERT: {
+            size_t ssize, dsize;
+            int ssigned, dsigned;
+            if (!sp || !il_type(in->type, &ssize, &ssigned) || !il_type(in->type2, &dsize, &dsigned)) return 1;
+            uint64_t x = (uint64_t)il_int(&stack[sp - 1], in->type);
+            stack[sp - 1].source = in->id;
+            il_set(&stack[sp - 1], x, dsize);
+            break;
+        }
+        case IL_CMP_EQ: case IL_CMP_NE: case IL_CMP_LT: case IL_CMP_LE: case IL_CMP_GT: case IL_CMP_GE:
+        case IL_ADD: case IL_SUB: case IL_MUL: case IL_DIV: case IL_REM:
+        case IL_AND: case IL_OR: case IL_XOR: case IL_SHL: case IL_SHR: {
+            if (sp < 2) return -1;
+            il_value *a = &stack[sp - 2], *b = &stack[sp - 1];
+            size_t size = 8;
+            int sgn = 0, fl = in->type == 8 || in->type == 9;
+            if (!fl && !il_type(in->type, &size, &sgn)) return 1;
+            uint64_t r = 0;
+            if (in->op <= IL_CMP_GE) {
+                int c;
+                if (fl) { double x = il_dbl(a, in->type), y = il_dbl(b, in->type); c = x < y ? -1 : x > y ? 1 : 0; }
+                else if (sgn) { int64_t x = il_int(a, in->type), y = il_int(b, in->type); c = x < y ? -1 : x > y; }
+                else { uint64_t x = (uint64_t)il_int(a, in->type), y = (uint64_t)il_int(b, in->type); c = x < y ? -1 : x > y; }
+                r = in->op == IL_CMP_EQ ? c == 0 : in->op == IL_CMP_NE ? c != 0 : in->op == IL_CMP_LT ? c < 0
+                  : in->op == IL_CMP_LE ? c <= 0 : in->op == IL_CMP_GT ? c > 0 : c >= 0;
+                size = 4;
+            } else if (fl) {
+                double x = il_dbl(a, in->type), y = il_dbl(b, in->type), z;
+                if (in->op == IL_ADD) z = x + y; else if (in->op == IL_SUB) z = x - y;
+                else if (in->op == IL_MUL) z = x * y; else if (in->op == IL_DIV && y != 0) z = x / y;
+                else return 1;
+                if (in->type == 8) { float f = (float)z; memcpy(&r, &f, 4); size = 4; } else memcpy(&r, &z, 8);
+            } else {
+                uint64_t x = (uint64_t)il_int(a, in->type), y = (uint64_t)il_int(b, in->type);
+                switch (in->op) {
+                case IL_ADD: r = x + y; break;
+                case IL_SUB: r = x - y; break;
+                case IL_MUL: r = x * y; break;
+                case IL_DIV: if (!y) return -1; r = sgn ? (uint64_t)((int64_t)x / (int64_t)y) : x / y; break;
+                case IL_REM: if (!y) return -1; r = sgn ? (uint64_t)((int64_t)x % (int64_t)y) : x % y; break;
+                case IL_AND: r = x & y; break;
+                case IL_OR:  r = x | y; break;
+                case IL_XOR: r = x ^ y; break;
+                case IL_SHL: r = y < 64 ? x << y : 0; break;
+                default:     r = y < 64 ? (sgn ? (uint64_t)((int64_t)x >> y) : x >> y) : 0; break;
+                }
+            }
+            sp--;
+            stack[sp - 1].source = in->id;
+            il_set(&stack[sp - 1], r, size);
+            break;
+        }
+        case IL_NOT: case IL_IS_TRUE: case IL_IS_FALSE: {
+            if (!sp) return -1;
+            size_t size = 8;
+            int sgn;
+            if (in->type <= 7) il_type(in->type, &size, &sgn);
+            uint64_t x = (uint64_t)il_int(&stack[sp - 1], in->type);
+            if (in->type > 7) x = il_dbl(&stack[sp - 1], in->type) != 0;
+            uint64_t r = in->op == IL_NOT ? ~x : in->op == IL_IS_TRUE ? x != 0 : x == 0;
+            stack[sp - 1].source = in->id;
+            il_set(&stack[sp - 1], r, in->op == IL_NOT ? size : 4);
+            break;
+        }
+        case IL_MEM_READ: {
+            if (!sp) return -1;
+            uint64_t addr = il_u64(&stack[sp - 1]);
+            il_value *v = &stack[sp - 1];
+            memset(v->bytes, 0, sizeof(v->bytes));
+            if (s->target->ops->read_memory(s->target, s->proc.pid, addr, v->bytes, (size_t)in->arg)) return -1;
+            v->source = in->id;
+            v->n = (size_t)in->arg;
+            break;
+        }
+        case IL_JUMP: case IL_JUMP_FALSE: case IL_JUMP_TRUE: {
+            int take = 1;
+            if (in->op != IL_JUMP) {
+                if (!sp) return -1;
+                int t = il_u64(&stack[--sp]) != 0;
+                take = in->op == IL_JUMP_TRUE ? t : !t;
+            }
+            if (take) {
+                if (in->arg < 0 || in->arg > n) return -1;
+                pc = (int)in->arg - 1;
+            }
+            break;
+        }
+        case IL_DUP:
+            if (!sp || sp == 16) return -1;
+            stack[sp] = stack[sp - 1];
+            sp++;
+            break;
+        case IL_POP:
+            if (!sp) return -1;
+            sp--;
+            break;
+        case IL_SAVE:
+            if (!sp || in->arg < 0 || in->arg >= 8) return 1;
+            locals[in->arg] = stack[--sp];
+            break;
+        case IL_LOAD:
+            if (sp == 16 || in->arg < 0 || in->arg >= 8) return 1;
+            stack[sp] = locals[in->arg];
+            stack[sp++].source = in->id;
+            break;
+        case IL_RETURN:
+            if (!sp || out->nresults == 8) return -1;
+            out->results[out->nresults++] = stack[--sp];   // e.g. an lvalue: its address, then its value
+            break;
+        }
+    }
+    return 0;
+}
+
+// Register source of an ExecuteQuery: the frame registers VS sent with it.
 static vr_node *frame_register(vr_node *frame_regs, int64_t id) {
     for (vr_node *r = frame_regs ? frame_regs->child : NULL; r; r = r->next)
         if (strcmp(r->name, "UnwoundRegisters") == 0 && vr_get_int(vr_find(r, "Identifier"), -1) == id)
             return vr_find(r, "Value");
     return NULL;
+}
+
+static int frame_reg(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t *n) {
+    vr_node *frame_regs = (vr_node *)ctx;
+    vr_node *v = frame_register(frame_regs, id);
+    int full;
+    size_t off = 0, size = 0;
+    if (!v && cv_subreg(id, &full, &off, &size)) v = frame_register(frame_regs, full);
+    else if (v) size = v->value.len;
+    if (!v || off + size > v->value.len || size > 16) return 0;
+    memset(out, 0, 16);
+    memcpy(out, v->value.data + off, size);
+    *n = size;
+    return 1;
+}
+
+// Register source at a breakpoint: the thread's live registers.
+static int live_reg(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t *n) {
+    int tid = *(int *)ctx;
+    vr_regs r;
+    if (s->target->ops->registers(s->target, s->proc.pid, tid, &r)) return 0;
+    int full = (int)id;
+    size_t off = 0, size = 8;
+    if (cv_subreg(id, &full, &off, &size)) id = full;
+    uint64_t v;
+    if (id >= 328 && id < 328 + VR_NGP) v = r.gp[id - 328];
+    else if (id == 33) v = r.rip;
+    else if (id == 34) { v = r.rflags; size = 4; }
+    else return 0;
+    memset(out, 0, 16);
+    for (size_t i = 0; i < size; i++) out[i] = (uint8_t)(v >> (8 * (off + i)));
+    *n = size;
+    return 1;
 }
 
 static void fill_query(vr_session *s, vr_writer *w, void *ctx) {
@@ -653,89 +938,151 @@ static void fill_query(vr_session *s, vr_writer *w, void *ctx) {
     vr_w_leaf_int(w, "FailureReason", 0);
 }
 
-static int top_frame_thread(vr_session *s, vr_node *frame);
-static int cv_writable(int64_t id, int *reg, size_t *off, size_t *size);
-static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n);
-
 static vr_result h_execute_query(vr_session *s, vr_node *op, vr_msg *m) {
     vr_node *query = vr_path(op, "Query", "DkmCompiledILInspectionQuery", NULL);
     if (!query) {
         vr_log("  [TODO] ExecuteQuery with a query other than DkmCompiledILInspectionQuery");
         return vr_status(VR_E_NOTIMPL);
     }
-    vr_node *frame_regs = vr_path(op, "ILContext", "StackFrame", "Registers", "DkmX64FrameRegisters", NULL);
+    il_ins prog[VR_MAX_IL];
+    int n;
     il_ctx *ic = (il_ctx *)msg_alloc(m, sizeof(il_ctx));
-    il_value stack[16];
-    int sp = 0;
     if (!ic) return vr_status(VR_E_FAIL);
-    for (vr_node *group = query->child; group; group = group->next) {
-        if (strcmp(group->name, "Instructions") != 0) continue;
-        for (vr_node *ins = group->child; ins; ins = ins->next) {
-            vr_uuid uid;
-            memset(&uid, 0, sizeof(uid));
-            vr_get_uuid(vr_find(ins, "UniqueId"), &uid);
-            if (strcmp(ins->name, "DkmILPushConstant") == 0) {
-                vr_node *v = vr_find(ins, "Value");
-                if (sp == 16 || !v || v->value.len > 16) goto unsupported;
-                stack[sp].source = uid;
-                stack[sp].n = v->value.len;
-                memcpy(stack[sp].bytes, v->value.data, v->value.len);
-                sp++;
-            } else if (strcmp(ins->name, "DkmILRegisterRead") == 0) {
-                int64_t id = vr_get_int(vr_find(ins, "RegisterId"), -1);
-                vr_node *v = frame_register(frame_regs, id);
-                int full;
-                size_t off = 0, size = 0;
-                if (!v && cv_subreg(id, &full, &off, &size)) v = frame_register(frame_regs, full);
-                else if (v) size = v->value.len;
-                if (sp == 16 || !v || off + size > v->value.len || size > 16) {
-                    vr_log("  [TODO] ExecuteQuery: register %lld not in the frame's registers", (long long)id);
-                    return vr_status(VR_E_NOTIMPL);
-                }
-                stack[sp].source = uid;
-                stack[sp].n = size;
-                memcpy(stack[sp].bytes, v->value.data + off, size);
-                sp++;
-            } else if (strcmp(ins->name, "DkmILConvert") == 0) {
-                size_t ssize, dsize;
-                int ssigned, dsigned;
-                if (!sp || !il_type(vr_get_int(vr_find(ins, "OriginalType"), -1), &ssize, &ssigned)
-                    || !il_type(vr_get_int(vr_find(ins, "TargetType"), -1), &dsize, &dsigned))
-                    goto unsupported;
-                il_value *top = &stack[sp - 1];
-                uint64_t v = 0;
-                for (size_t i = 0; i < ssize; i++) v |= (uint64_t)(i < top->n ? top->bytes[i] : 0) << (8 * i);
-                if (ssigned && ssize < 8 && (v >> (8 * ssize - 1)) & 1) v |= ~0ULL << (8 * ssize);
-                top->source = uid;
-                top->n = dsize;
-                memset(top->bytes, 0, sizeof(top->bytes));
-                for (size_t i = 0; i < dsize; i++) top->bytes[i] = (uint8_t)(v >> (8 * i));
-            } else if (strcmp(ins->name, "DkmILRegisterWrite") == 0) {
-                // An assignment in Watch/Immediate (e.g. rip = ...): the top
-                // value into a register of the query's frame, if that is the top
-                // frame of its thread.
-                int64_t id = vr_get_int(vr_find(ins, "RegisterId"), -1);
-                int tid = top_frame_thread(s, vr_path(op, "ILContext", "StackFrame", NULL));
-                if (!sp || tid < 0) goto unsupported;
-                il_value *v = &stack[--sp];
-                int rc = write_register(s, tid, id, v->bytes, v->n);
-                if (rc) {
-                    vr_log("  [EDIT] ExecuteQuery: register %lld of thread %#x not written", (long long)id, tid);
-                    return vr_status(rc > 0 ? VR_E_NOTIMPL : VR_E_FAIL);
-                }
-            } else if (strcmp(ins->name, "DkmILReturnTop") == 0) {
-                if (!sp || ic->nresults == 8) goto unsupported;
-                ic->results[ic->nresults++] = stack[sp - 1];
-            } else {
-                vr_log("  [TODO] ExecuteQuery: IL instruction %s -> E_NOTIMPL", ins->name);
-                return vr_status(VR_E_NOTIMPL);
-            }
-        }
+    if (il_compile(query, prog, VR_MAX_IL, &n)) return vr_status(VR_E_NOTIMPL);
+    vr_node *frame_regs = vr_path(op, "ILContext", "StackFrame", "Registers", "DkmX64FrameRegisters", NULL);
+    // An assignment (RegisterWrite) changes the live registers of the
+    // query's frame, if it is the top frame of its thread.
+    int tid = top_frame_thread(s, vr_path(op, "ILContext", "StackFrame", NULL));
+    int rc = il_run(s, prog, n, frame_reg, frame_regs, tid, ic);
+    if (rc) {
+        vr_log("  [TODO] ExecuteQuery: program %s", rc > 0 ? "not supported here" : "failed");
+        return vr_status(rc > 0 ? VR_E_NOTIMPL : VR_E_FAIL);
     }
     return out(fill_query, ic);
-unsupported:
-    vr_log("  [TODO] ExecuteQuery: unsupported IL program -> E_NOTIMPL");
-    return vr_status(VR_E_NOTIMPL);
+}
+
+// ---- breakpoint conditions -----------------------------------------------------------------
+//
+// VS hands hit counts and conditions to the monitor (msvsmon evaluates
+// them): SetHitCountCondition (DkmBreakpointHitCountConditionOperator: 0
+// Equal, 1 EqualOrGreater, 2 Modulo; HitCountValue sets the count,
+// 0xFFFFFFFF keeps it), SetCompiledCondition (DkmBreakpointConditionOperator:
+// 0 BreakWhenTrue, 1 BreakWhenChanged), GetHitCountConditionStatus and
+// ClearHitCountCondition (both answer CurrentHitCount).
+
+// The last 3 bytes of a breakpoint id, as the log names objects.
+static unsigned bp_tail(const vr_uuid *u) { return (unsigned)u->b[13] << 16 | (unsigned)u->b[14] << 8 | u->b[15]; }
+
+static vr_bp_cond *bp_cond(vr_session *s, const vr_uuid *bp, int create) {
+    for (int i = 0; i < s->nconds; i++)
+        if (same_uuid(&s->conds[i].bp, bp)) return &s->conds[i];
+    if (!create || s->nconds == VR_MAX_CONDS) return NULL;
+    vr_bp_cond *c = &s->conds[s->nconds++];
+    memset(c, 0, sizeof(*c));
+    c->bp = *bp;
+    return c;
+}
+
+static int cond_bp_id(vr_node *op, vr_uuid *id) {
+    static const char *const names[] = {"RuntimeBreakpoint", "InstructionBreakpoint", "DataBreakpoint"};
+    for (size_t i = 0; i < 3; i++)
+        if (!vr_get_uuid(vr_path(op, names[i], "UniqueId", NULL), id)) return 0;
+    return -1;
+}
+
+static vr_result h_set_hit_count(vr_session *s, vr_node *op, vr_msg *m) {
+    vr_uuid id;
+    int64_t oper = vr_get_int(vr_path(op, "Condition", "Operator", NULL), -1);
+    if (cond_bp_id(op, &id) || oper < 0 || oper > 2) return vr_status(VR_E_NOTIMPL);
+    vr_bp_cond *c = bp_cond(s, &id, 1);
+    if (!c) return vr_status(VR_E_FAIL);
+    c->has_hc = 1;
+    c->hc_op = (int)oper;
+    c->hc_operand = (uint32_t)vr_get_int(vr_path(op, "Condition", "Operand", NULL), 0);
+    uint32_t value = (uint32_t)vr_get_int(vr_find(op, "HitCountValue"), 0xFFFFFFFF);
+    if (value != 0xFFFFFFFFu) c->count = value;
+    vr_log("  [COND] breakpoint %06x: hit count %s %u (count %u)", bp_tail(&id),
+           c->hc_op == 0 ? "=" : c->hc_op == 1 ? ">=" : "multiple of", c->hc_operand, c->count);
+    return vr_status(VR_S_OK);
+}
+
+static void fill_hit_count(vr_session *s, vr_writer *w, void *ctx) {
+    vr_w_leaf_int(w, "CurrentHitCount", *(uint32_t *)ctx);
+}
+
+static vr_result hit_count_reply(vr_session *s, vr_node *op, vr_msg *m, int clear) {
+    vr_uuid id;
+    if (cond_bp_id(op, &id)) return vr_status(VR_E_FAIL);
+    vr_bp_cond *c = bp_cond(s, &id, 0);
+    uint32_t *count = (uint32_t *)msg_alloc(m, sizeof(uint32_t));
+    if (!count) return vr_status(VR_E_FAIL);
+    *count = c ? c->count : 0;
+    if (c && clear) c->has_hc = 0;
+    return out(fill_hit_count, count);
+}
+
+static vr_result h_get_hit_count(vr_session *s, vr_node *op, vr_msg *m) { return hit_count_reply(s, op, m, 0); }
+static vr_result h_clear_hit_count(vr_session *s, vr_node *op, vr_msg *m) { return hit_count_reply(s, op, m, 1); }
+
+static vr_result h_set_condition(vr_session *s, vr_node *op, vr_msg *m) {
+    vr_uuid id;
+    if (cond_bp_id(op, &id)) return vr_status(VR_E_FAIL);
+    vr_node *query = vr_path(op, "CompiledCondition", "DkmCompiledILInspectionQuery", NULL);
+    int64_t oper = vr_get_int(vr_find(op, "ConditionOperator"), 0);
+    vr_bp_cond *c = bp_cond(s, &id, query != NULL);
+    if (!query) {                                    // no condition (not captured; assumed)
+        if (c) c->has_expr = 0;
+        vr_log("  [COND] breakpoint %06x: condition removed", bp_tail(&id));
+        return vr_status(VR_S_OK);
+    }
+    if (!c || oper < 0 || oper > 1) return vr_status(oper < 0 || oper > 1 ? VR_E_NOTIMPL : VR_E_FAIL);
+    int n;
+    if (il_compile(query, c->prog, VR_MAX_IL, &n)) {
+        c->has_expr = 0;
+        return vr_status(VR_E_NOTIMPL);              // VS: "the condition could not be set"
+    }
+    c->nprog = n;
+    c->has_expr = 1;
+    c->when_changed = (int)oper;
+    c->has_last = 0;
+    vr_log("  [COND] breakpoint %06x: condition of %d instructions, break when %s", bp_tail(&id), n,
+           oper ? "changed" : "true");
+    return vr_status(VR_S_OK);
+}
+
+// At a hit of breakpoint bp on thread tid: 1 = stop (VS gets the event),
+// 0 = condition not met (resume).  An evaluation error stops: never skip a
+// breakpoint silently.  The hit count counts hits whose condition holds
+// (believed to be VS's behaviour; not verified with both set).
+int vr_breakpoint_should_stop(vr_session *s, const vr_uuid *bp, int tid) {
+    vr_bp_cond *c = bp_cond(s, bp, 0);
+    if (!c) return 1;
+    if (c->has_expr) {
+        il_ctx res;
+        memset(&res, 0, sizeof(res));
+        int rc = il_run(s, c->prog, c->nprog, live_reg, &tid, -1, &res);
+        if (rc || !res.nresults) {
+            vr_log("  [COND] breakpoint %06x: condition could not be evaluated; stopping", bp_tail(bp));
+            return 1;
+        }
+        il_value *v = &res.results[res.nresults - 1];
+        if (c->when_changed) {
+            int changed = c->has_last && (c->last.n != v->n || memcmp(c->last.bytes, v->bytes, v->n));
+            int first = !c->has_last;
+            memcpy(&c->last, v, sizeof(c->last));
+            c->has_last = 1;
+            if (first || !changed) return 0;
+        } else {
+            int truth = 0;
+            for (size_t i = 0; i < v->n; i++) truth |= v->bytes[i];
+            if (!truth) return 0;
+        }
+    }
+    c->count++;
+    if (!c->has_hc) return 1;
+    if (c->hc_op == 0) return c->count == c->hc_operand;
+    if (c->hc_op == 1) return c->count >= c->hc_operand;
+    return c->hc_operand && c->count % c->hc_operand == 0;
 }
 
 // ---- changes: memory, registers, Set Next Statement, Freeze / Thaw ---------------------
@@ -968,6 +1315,10 @@ static const struct { const char *name; vr_handler fn; } k_handlers[] = {
     {"IDkmMonitorDeploymentAgent_DeleteFile", h_no_deployment},
     {"IDkmStopDebuggingOperations_Detach", h_detach},
     {"IDkmMemoryOperation_WriteMemory", h_write_memory},
+    {"IDkmBreakpointConditionProcessor_SetHitCountCondition", h_set_hit_count},
+    {"IDkmBreakpointConditionProcessor_GetHitCountConditionStatus", h_get_hit_count},
+    {"IDkmBreakpointConditionProcessor_ClearHitCountCondition", h_clear_hit_count},
+    {"IDkmBreakpointConditionProcessor_SetCompiledCondition", h_set_condition},
     {"IDkmRegisterWrite_SetRegisterValue", h_set_register},
     {"IDkmRuntimeSetNextStatement_SetNextStatement", h_set_next_statement},
     {"IDkmAfterSetNextStatementNotification_OnSetNextStatementCompleted", h_ok},

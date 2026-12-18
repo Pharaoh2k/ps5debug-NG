@@ -186,6 +186,8 @@ static int ft_suspend(vr_target *t, int pid, int tid, int delta) {
     return prev;
 }
 
+static void ft_resume(vr_target *t, int pid) { F(t)->resumes++; }
+
 static void push(fake_target *f, const vr_event *ev) {
     if (f->nevents < FAKE_MAX_EVENTS) f->events[f->nevents++] = *ev;
     if (f->base.on_event) f->base.on_event(f->base.on_event_ctx);
@@ -266,7 +268,7 @@ static const vr_target_ops k_fake_ops = {
     .registers = ft_registers, .stack = ft_stack, .stack_range = ft_stack_range,
     .stack_token = ft_stack_token, .read_memory = ft_read_memory, .describe = NULL,
     .write_memory = ft_write_memory, .set_register = ft_set_register, .suspend = ft_suspend,
-    .function_start = NULL, .resume = ft_nop_pid, .stop = ft_stop, .step = ft_step,
+    .function_start = NULL, .resume = ft_resume, .stop = ft_stop, .step = ft_step,
     .poll_event = ft_poll_event, .add_breakpoint = ft_add_bp, .remove_breakpoint = ft_remove_bp,
     .breakpoint_owners = ft_bp_owners, .watchpoint_problem = ft_wp_problem,
     .add_watchpoint = ft_add_wp, .remove_watchpoint = ft_remove_wp, .watchpoint_owners = ft_wp_owners,

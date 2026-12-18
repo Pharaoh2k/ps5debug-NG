@@ -369,57 +369,58 @@ static int header_column(const char *line, size_t len, const char *name) {
     return -1;
 }
 
+// One pass over the file, a large chunk at a time: complete lines are taken
+// in place and only the partial last line of a chunk is moved.
 int sw_names_load(sw_ctx *c, const char *path) {
     sw_names *s = names_of(c);
     if (!s || !s->nnids) return -1;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    size_t cap = 1 << 16, have = 0;
+    const size_t cap = 1 << 20;
+    size_t have = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { close(fd); return -1; }
     int nid_col = -1, name_col = -1, header = 1, found = 0, eof = 0;
-    while (!eof || have) {
-        if (!eof && have < cap) {
-            long r = read(fd, buf + have, cap - have);
-            if (r <= 0) eof = 1;
-            else have += (size_t)r;
-        }
-        char *nl = (char *)memchr(buf, '\n', have);
-        size_t len = nl ? (size_t)(nl - buf) : (eof ? have : 0);
-        if (!nl && !eof) {
-            if (have == cap) { have = 0; }                // an absurd line: drop it
-            continue;
-        }
-        size_t used = nl ? len + 1 : len;
-        if (len && buf[len - 1] == '\r') len--;
-        if (header) {
-            nid_col = header_column(buf, len, "nid");
-            name_col = header_column(buf, len, "name");
-            header = 0;
-            if (nid_col < 0 || name_col < 0) break;
-        } else {
+    while (!eof) {
+        long r = read(fd, buf + have, cap - have);
+        if (r <= 0) eof = 1;
+        else have += (size_t)r;
+        size_t pos = 0;
+        for (;;) {
+            char *nl = (char *)memchr(buf + pos, '\n', have - pos);
+            if (!nl && !(eof && pos < have)) break;     // a partial line: wait for more
+            size_t len = nl ? (size_t)(nl - (buf + pos)) : have - pos;
+            const char *line = buf + pos;
+            pos += nl ? len + 1 : len;
+            if (len && line[len - 1] == '\r') len--;
+            if (header) {
+                nid_col = header_column(line, len, "nid");
+                name_col = header_column(line, len, "name");
+                header = 0;
+                if (nid_col < 0 || name_col < 0) { eof = 1; break; }
+                continue;
+            }
             const char *nid, *name;
             size_t nl_, ml;
-            if (csv_field(buf, len, nid_col, &nid, &nl_) && nl_ == 11
-                && csv_field(buf, len, name_col, &name, &ml) && ml) {
-                char key[12];
-                memcpy(key, nid, 11);
-                key[11] = 0;
-                nid_name *e = nid_find(s, key);
-                if (e) {
-                    char *copy = (char *)malloc(ml + 1);
-                    if (copy) {
-                        memcpy(copy, name, ml);
-                        copy[ml] = 0;
-                        if (!e->name) found++;
-                        free(e->name);                    // the last non-empty name wins
-                        e->name = copy;
-                    }
-                }
-            }
+            if (!csv_field(line, len, nid_col, &nid, &nl_) || nl_ != 11) continue;
+            char key[12];
+            memcpy(key, nid, 11);
+            key[11] = 0;
+            nid_name *e = nid_find(s, key);
+            if (!e || !csv_field(line, len, name_col, &name, &ml) || !ml) continue;
+            char *copy = (char *)malloc(ml + 1);
+            if (!copy) continue;
+            memcpy(copy, name, ml);
+            copy[ml] = 0;
+            if (!e->name) found++;
+            free(e->name);                                // the last non-empty name wins
+            e->name = copy;
         }
-        memmove(buf, buf + used, have - used);
-        have -= used;
+        if (pos == 0 && have == cap) have = 0;            // an absurd line: drop it
+        else {
+            memmove(buf, buf + pos, have - pos);
+            have -= pos;
+        }
     }
     free(buf);
     close(fd);

@@ -859,6 +859,133 @@ static int check_changes(capture_t *c) {
     return mem_ok && reg_ok && sns_ok && susp_ok && src_ok && exc_ok && exit_ok;
 }
 
+// ---- [5] breakpoint conditions ----------------------------------------------------------
+
+// One stop at the breakpoint; what the session did with it.
+typedef struct { int resumed, hit, async_break; } hit_result;
+
+static hit_result hit_once(vr_session *s, fake_target *ft, mem_io *m, uint64_t addr, int requested) {
+    hit_result r = {0, 0, 0};
+    int before = ft->resumes;
+    m->outlen = 0;
+    vr_wsession_free(&s->wsess);
+    vr_wsession_init(&s->wsess);
+    vr_event ev = {.kind = VR_EV_STOPPED, .tid = 100001, .sig = 5, .reason = VR_STOP_BREAKPOINT,
+                   .addr = addr, .requested = requested};
+    on_target_event(s, &ev);
+    s->closed = 0;
+    r.resumed = ft->resumes - before;
+    env_t *e;
+    int n = split_nmf(m->out, m->outlen, &e);
+    shape_set *set = (shape_set *)calloc(1, sizeof(shape_set));
+    callback_shapes(e, n, '>', set);
+    for (int i = 0; i < set->n; i++) {
+        r.hit |= strstr(set->sk[i], "XapiRuntimeBreakpointEvent") != NULL;
+        r.async_break |= strstr(set->sk[i], "XapiAsyncBreakCompleteEvent") != NULL;
+    }
+    free(e);
+    return r;
+}
+
+static vr_node *cond_query(vr_arena *a, uint64_t value) {
+    vr_node *q = mk(a, "DkmCompiledILInspectionQuery");
+    vr_node *i = add(add(q, mk(a, "Instructions")), mk(a, "DkmILRegisterRead"));
+    add(i, leaf_int(a, "RegisterId", 328));                          // rax
+    i = add(add(q, mk(a, "Instructions")), mk(a, "DkmILPushConstant"));
+    add(i, leaf_bytes(a, "Value", &value, 8));
+    i = add(add(q, mk(a, "Instructions")), mk(a, "DkmILCompareEqual"));
+    add(i, leaf_int(a, "Type", 7));
+    i = add(add(q, mk(a, "Instructions")), mk(a, "DkmILConvert"));
+    add(i, leaf_int(a, "OriginalType", 4));
+    add(i, leaf_int(a, "TargetType", 0));
+    add(add(q, mk(a, "Instructions")), mk(a, "DkmILReturnTop"));
+    return q;
+}
+
+static int check_conditions(void) {
+    fake_target ft;
+    fake_target_init(&ft);
+    mem_io m = {NULL, 0, 0, NULL, 0, 0};
+    vr_io io = {&m, mem_recv, mem_send, NULL};
+    vr_session *s = (vr_session *)calloc(1, sizeof(vr_session));
+    vr_session_init(s, &io, &ft.base, 1);
+    s->attached = 1;
+    ft.base.ops->process(&ft.base, 58, &s->proc);
+    vr_module mods[3];
+    int nm = ft.base.ops->modules(&ft.base, 58, mods, 3);
+    for (int i = 0; i < nm; i++) { s->modules[i].m = mods[i]; vr_random_bytes(s->modules[i].id.b, 16); }
+    s->nmodules = nm;
+    vr_random_bytes(s->threads[0].id.b, 16);
+    s->threads[0].tid = 100001;
+    s->nthreads = 1;
+    vr_uuid bp;
+    vr_random_bytes(bp.b, 16);
+    uint64_t addr = mods[0].base + 0x1049;
+    const char *kind;
+    ft.base.ops->add_breakpoint(&ft.base, addr, &bp, &kind);
+    s->bps[0].id = bp; s->bps[0].addr = addr; s->nbps = 1;
+    vr_log_quiet = 1;
+    announce_target_changes(s);          // the fake's threads, so stops report at once
+    s->closed = 0;
+
+    vr_arena a = {0};
+    vr_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    // Hit count = 5: only the fifth hit stops.
+    vr_node *op = mk(&a, "IDkmBreakpointConditionProcessor_SetHitCountCondition");
+    add(add(op, mk(&a, "RuntimeBreakpoint")), leaf_uuid(&a, "UniqueId", &bp));
+    vr_node *cond = add(op, mk(&a, "Condition"));
+    add(cond, leaf_int(&a, "Operator", 0));
+    add(cond, leaf_int(&a, "Operand", 5));
+    add(op, leaf_int(&a, "HitCountValue", 0));
+    int ok_hc = h_set_hit_count(s, op, &msg).status == VR_S_OK;
+    int stops = 0, resumes = 0;
+    for (int i = 1; i <= 6; i++) {
+        hit_result r = hit_once(s, &ft, &m, addr, 0);
+        stops += r.hit;
+        resumes += r.resumed;
+        if (i == 5) ok_hc &= r.hit && !r.resumed;
+    }
+    ok_hc &= stops == 1 && resumes == 5;
+    op = mk(&a, "IDkmBreakpointConditionProcessor_GetHitCountConditionStatus");
+    add(add(op, mk(&a, "RuntimeBreakpoint")), leaf_uuid(&a, "UniqueId", &bp));
+    vr_result gr = h_get_hit_count(s, op, &msg);
+    ok_hc &= gr.kind == VR_RES_OUT && *(uint32_t *)gr.ctx == 6;
+    op = mk(&a, "IDkmBreakpointConditionProcessor_ClearHitCountCondition");
+    add(add(op, mk(&a, "RuntimeBreakpoint")), leaf_uuid(&a, "UniqueId", &bp));
+    h_clear_hit_count(s, op, &msg);
+
+    // Condition rax == 0 (the fake target's rax is 0): stops; rax == 1: resumes.
+    int ok_cond = 1;
+    for (int k = 0; k < 2; k++) {
+        op = mk(&a, "IDkmBreakpointConditionProcessor_SetCompiledCondition");
+        add(add(op, mk(&a, "InstructionBreakpoint")), leaf_uuid(&a, "UniqueId", &bp));
+        add(add(op, mk(&a, "CompiledCondition")), cond_query(&a, (uint64_t)k));
+        add(op, leaf_int(&a, "ConditionOperator", 0));
+        ok_cond &= h_set_condition(s, op, &msg).status == VR_S_OK;
+        hit_result r = hit_once(s, &ft, &m, addr, 0);
+        ok_cond &= k == 0 ? (r.hit && !r.resumed) : (!r.hit && r.resumed == 1);
+    }
+    // False condition while a step runs: the step goes on.
+    s->step.active = 1;
+    s->step.tid = 100001;
+    s->step.kind = VR_STEP_OVER;
+    hit_result r = hit_once(s, &ft, &m, addr, 0);
+    int ok_step = s->step.active && r.resumed == 1 && !r.hit;
+    s->step.active = 0;
+    // False condition, but a Break All waits for this stop: reported as one.
+    r = hit_once(s, &ft, &m, addr, 1);
+    int ok_req = r.async_break && !r.resumed;
+    vr_arena_free(&a);
+    vr_arena_free(&msg.arena);
+    vr_log_quiet = 0;
+    printf("[5] breakpoint conditions: hit count %d, condition %d, step survives %d, Break All kept %d\n",
+           ok_hc, ok_cond, ok_step, ok_req);
+    vr_session_close(s);
+    free(m.out); free(s);
+    return ok_hc && ok_cond && ok_step && ok_req;
+}
+
 int main(int argc, char **argv) {
     int ok = 1;
     vr_log_quiet = 1;
@@ -879,6 +1006,7 @@ int main(int argc, char **argv) {
             ok &= check_changes(&caps[i]);
         }
     }
+    ok &= check_conditions();
     printf(ok ? "PASS\n" : "FAIL\n");
     return !ok;
 }

@@ -198,6 +198,7 @@ int vr_callback(vr_session *s, const char *op_name,
     if (send_writer(s, &w)) return -1;
     vr_log("  -> DuplexCallbackRequest %s", op_name);
     s->cb_stop = 1;
+    s->cb_status = 0;
     for (;;) {                  // pump: VS serves the callback, possibly asking us things first
         vr_msg *m = recv_msg(s);
         if (!m) {
@@ -208,6 +209,7 @@ int vr_callback(vr_session *s, const char *op_name,
         if (strcmp(m->kind, "DuplexCallbackReplyType") == 0 && m->has_ltid && uuid_eq(&m->ltid, &s->event_ltid)) {
             if (m->nops && strcmp(m->ops[0]->name, "StatusCode") == 0) {
                 int64_t st = vr_get_int(m->ops[0], 0);
+                s->cb_status = st;
                 if (st) vr_log("  [WARN] VS returned %#010x for %s", (unsigned)st, op_name);
             } else if (m->nops && vr_find(m->ops[0], "Stop")) {
                 s->cb_stop = vr_get_bool(vr_find(m->ops[0], "Stop"), 1);
@@ -767,9 +769,12 @@ static void announce_target_changes(vr_session *s) {
 }
 
 // The first VS breakpoint (code or data) a stop with this reason/address hit.
-static int user_breakpoint(vr_session *s, vr_stop_reason reason, uint64_t addr, vr_uuid *out) {
+// A stop at one of VS's breakpoints: 1 = report it (*out: the breakpoint),
+// -1 = a breakpoint whose condition or hit count says go on, 0 = none.
+// Conditions are evaluated here, once per stop.
+static int user_breakpoint(vr_session *s, vr_stop_reason reason, uint64_t addr, int tid, vr_uuid *out) {
     vr_uuid owners[16];
-    int n = 0, data = reason == VR_STOP_WATCHPOINT;
+    int n = 0, data = reason == VR_STOP_WATCHPOINT, matched = 0;
     if (reason == VR_STOP_BREAKPOINT)
         n = s->target->ops->breakpoint_owners(s->target, addr, owners, 16);
     else if (reason == VR_STOP_WATCHPOINT)
@@ -777,10 +782,13 @@ static int user_breakpoint(vr_session *s, vr_stop_reason reason, uint64_t addr, 
     for (int i = 0; i < n; i++)
         for (int j = 0; j < s->nbps; j++)
             if (s->bps[j].data == data && uuid_eq(&s->bps[j].id, &owners[i])) {
-                *out = owners[i];
-                return 1;
+                matched = 1;
+                if (vr_breakpoint_should_stop(s, &owners[i], tid)) {
+                    *out = owners[i];
+                    return 1;
+                }
             }
-    return 0;
+    return matched ? -1 : 0;
 }
 
 static void cb_breakpoint_hit(vr_session *s, const vr_uuid *bp, const vr_uuid *thread) {
@@ -793,7 +801,20 @@ static void cb_breakpoint_hit(vr_session *s, const vr_uuid *bp, const vr_uuid *t
 }
 
 static void cb_async_break_complete(vr_session *s, vr_uuid *thread) {
+    s->break_pending = 0;
     cb_stopping_event(s, "XapiAsyncBreakCompleteEvent", fill_async_break, thread);
+    // A Break All that reached us while VS was still busy with another
+    // stopping event (a tracepoint's message): VS refuses this one, goes on
+    // with the other and continues, and then waits for the break.
+    if (s->cb_status && !s->closed) {
+        if (s->break_tries++ == 0) {
+            vr_log("  [STATE] VS is not ready for the break yet; breaking after its next continue");
+            s->break_pending = 1;
+        } else {                                 // stale: VS is not waiting for one; do not hang it
+            vr_log("  [STATE] VS does not want this break; resuming");
+            s->target->ops->resume(s->target, s->proc.pid);
+        }
+    }
 }
 
 // ---- crashes as Win32 exceptions ---------------------------------------------------------
@@ -926,7 +947,7 @@ static void cb_exception(vr_session *s, const vr_event *ev, const vr_uuid *threa
     s->target->ops->resume(s->target, s->proc.pid);
 }
 
-static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t addr);
+static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t addr, int ub);
 
 static void on_target_event(vr_session *s, const vr_event *ev) {
     if (!s->attached) return;
@@ -954,14 +975,29 @@ static void on_target_event(vr_session *s, const vr_event *ev) {
         vr_job_process_gone(s, code);
         return;
     }
-    if (s->step.active && step_event(s, ev->tid, ev->reason, ev->addr))
-        return;                                  // the step continues; nothing to report yet
-    announce_target_changes(s);
     vr_uuid thread, bp;
+    int ub = user_breakpoint(s, ev->reason, ev->addr, ev->tid, &bp);
+    if (ub < 0 && ev->requested) ub = 0;         // a Break All waits for this stop: report it as one
+    if (s->break_pending && ev->requested) ub = 0;   // VS refused it once already: no more tracepoint hits first
+    if (s->step.active && step_event(s, ev->tid, ev->reason, ev->addr, ub))
+        return;                                  // the step continues; nothing to report yet
+    if (ub < 0) {                                // condition / hit count not met
+        s->target->ops->resume(s->target, s->proc.pid);
+        return;
+    }
+    announce_target_changes(s);
     if (vr_thread_uuid(s, ev->tid, &thread) && main_thread_uuid(s, &thread))
         memset(&thread, 0, sizeof(thread));
-    if (user_breakpoint(s, ev->reason, ev->addr, &bp)) {
+    if (ub > 0) {
         cb_breakpoint_hit(s, &bp, &thread);
+        // The Break All's stop was a breakpoint hit.  VS may only log it (a
+        // tracepoint) and continue: the break is still owed, as on Windows,
+        // where the break-in is an event of its own that follows.
+        if (ev->requested && !s->closed) s->break_pending = 1;
+        if (!s->cb_stop && !s->closed) {         // VS logged it (tracepoint) and wants to go on
+            vr_log("  [STATE] VS does not stop for the breakpoint; resuming");
+            s->target->ops->resume(s->target, s->proc.pid);
+        }
     } else if (ev->reason == VR_STOP_SIGNAL) {
         cb_exception(s, ev, &thread);
     } else {
@@ -1079,11 +1115,12 @@ void vr_start_step(vr_session *s, const vr_vsobj *stepper, int tid) {
 
 // Feed a stop into the active step.  1 if absorbed (the step goes on), 0 to
 // report the stop normally (the step is cancelled unless it completed).
-static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t addr) {
+// ub: user_breakpoint's verdict for this stop (1 report, -1 condition not
+// met, 0 none).
+static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t addr, int ub) {
     vr_step *st = &s->step;
     int pid = s->proc.pid;
-    vr_uuid bp;
-    if (user_breakpoint(s, reason, addr, &bp)) {
+    if (ub > 0) {
         vr_cancel_step(s);                       // a user breakpoint (code or data) wins
         return 0;
     }
@@ -1113,6 +1150,10 @@ static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t ad
         } else {                                 // other thread or recursion: keep going
             s->target->ops->resume(s->target, pid);
         }
+        return 1;
+    }
+    if (ub < 0) {                                // a conditional breakpoint not met: step on
+        s->target->ops->resume(s->target, pid);
         return 1;
     }
     vr_cancel_step(s);                           // interrupt, signal, trap: report it

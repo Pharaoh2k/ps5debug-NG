@@ -88,6 +88,26 @@ typedef struct {
 
 typedef void (*vr_job)(vr_session *s, intptr_t arg);
 
+// A compiled IL instruction (handlers.c).
+#define VR_MAX_IL    64
+typedef struct {
+    uint8_t  op, type, type2, n;
+    uint8_t  bytes[16];          // PushConstant
+    int64_t  arg;                // register id, memory size, jump target, local index
+    vr_uuid  id;                 // the instruction's UniqueId (a result's SourceId)
+} il_ins;
+
+// A breakpoint's condition and hit count, evaluated monitor-side.
+#define VR_MAX_CONDS 32
+typedef struct {
+    vr_uuid  bp;
+    int      has_expr, when_changed, nprog, has_last;
+    il_ins   prog[VR_MAX_IL];
+    struct { vr_uuid source; uint8_t bytes[16]; size_t n; } last;   // when changed: previous value
+    int      has_hc, hc_op;
+    uint32_t hc_operand, count;
+} vr_bp_cond;
+
 struct vr_session {
     vr_io      *io;
     vr_nmf      nmf;
@@ -128,12 +148,17 @@ struct vr_session {
     vr_step     step;
     int64_t     event_id;
     int         cb_stop;        // <Stop> of the last SendStoppingEventsToIDE reply
+    int64_t     cb_status;      // its StatusCode (0 = accepted)
+    int         break_pending;  // a Break All still owed to VS: break after the next continue
+    int         break_tries;    // AsyncBreakComplete events VS refused for this Break All
     vr_uuid     exc_source;     // SourceId of VS's Win32 exception triggers
     // Exception Settings, as VS's triggers (stage bits: 0x01 break when
     // thrown, 0x20 when unhandled).  Later triggers for the same code win.
     struct { uint32_t code; uint8_t stage; } exc_codes[512];
     int         nexc_codes;
     int         exc_win32_stage, exc_global_stage;   // -1: none
+    vr_bp_cond  conds[VR_MAX_CONDS];
+    int         nconds;
 };
 
 // Lifecycle.  run() returns when VS closes the session; close() detaches.
@@ -171,6 +196,7 @@ int     vr_get_bool(const vr_node *n, int def);
 
 // Handler table (handlers.c).
 vr_handler vr_find_handler(const char *op_name);
+int        vr_breakpoint_should_stop(vr_session *s, const vr_uuid *bp, int tid);
 
 #define VR_ACTION "http://schemas.microsoft.com/vstudio/msvsmon/2009/"
 #define VR_NS     "http://schemas.microsoft.com/vstudio/msvsmon/2009"
