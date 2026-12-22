@@ -26,6 +26,7 @@ bool fw_uses_kernel_dbreg_path(void) {
     case 0x11000000u: case 0x11200000u: case 0x11400000u: case 0x11600000u:                    /* 11.00 11.20 11.40 11.60 */
     case 0x12000000u: case 0x12020000u: case 0x12200000u: case 0x12400000u: case 0x12600000u: case 0x12700000u: /* 12.00 12.02 12.20 12.40 12.60 12.70 */
     case 0x13000000u: case 0x13200000u: case 0x13400000u: case 0x13420000u: case 0x13600000u:  /* 13.00 13.20 13.40 13.42 13.60 */
+    case 0x14000000u: case 0x14100000u: case 0x14200000u: case 0x14220000u: case 0x14230000u:  /* 14.00 14.10 14.20 14.22 14.23 */
         return true;
     default:
         return false;
