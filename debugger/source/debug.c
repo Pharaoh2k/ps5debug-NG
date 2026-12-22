@@ -1025,10 +1025,10 @@ int debug_setregs_handle(int fd, struct cmd_packet *packet) {
     if (pid == 0) goto err;
 
     struct cmd_debug_setreg_packet *sp = (struct cmd_debug_setreg_packet *)packet->data;
-    if (!sp) goto err;
+    if (!sp || packet->datalen < sizeof(*sp) || sp->length != REG_BLOB_SIZE) goto err;
 
     net_send_int32(fd, CMD_SUCCESS);
-    net_recv_all(fd, buf, sp->length, 1);
+    if (net_recv_all(fd, buf, REG_BLOB_SIZE, 1) < 0) goto err;
 
     if (ptrace_elev(PT_SETREGS, pid, buf, 0) == -1 && errno != 0) goto err;
 

@@ -53,10 +53,13 @@ static int sys_proc_rw_inner(uint32_t pid, uint64_t address, void *data,
     return 0;
 }
 
+/* Callers that already hold g_proc_rw_mutex (e.g. native debug commands)
+   receive EDEADLK on relock and keep their outer hold: only a lock acquired
+   here is released here. */
 static long sys_proc_rw(uint64_t pid, uint64_t address, uint64_t length,
                          void *data, uint64_t arg5, int write)
 {
-    scePthreadMutexLock(&g_proc_rw_mutex);
+    int locked = scePthreadMutexLock(&g_proc_rw_mutex) == 0;
     int rc;
     if (write && length != 0 && ps5debug_write_needs_prefix(address)) {
         int diagnostic = ps5debug_write_diagnostics_enabled();
@@ -123,7 +126,7 @@ static long sys_proc_rw(uint64_t pid, uint64_t address, uint64_t length,
         rc = sys_proc_rw_inner((uint32_t)pid, address, data, length,
                                (uint64_t *)(uintptr_t)arg5, write);
     }
-    scePthreadMutexUnlock(&g_proc_rw_mutex);
+    if (locked) scePthreadMutexUnlock(&g_proc_rw_mutex);
     return rc;
 }
 
