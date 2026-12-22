@@ -192,9 +192,17 @@ static void caveat4_diag(int self_pid) {
 }
 #endif
 
-int elev_save_and_set(struct elev_state *st) {
+/* Process credentials are process-wide: two threads elevating concurrently
+   would save each other's elevated values and restore the wrong ones. Hold
+   g_proc_rw_mutex across elevated sections (the same lock held by
+   sys_proc_rw's priv_syscall_573 and native debug commands). A thread that
+   already holds g_proc_rw_mutex gets EDEADLK and keeps its outer hold; any
+   other lock failure fails the elevation. Lock order stays:
+   g_debug_arbiter_mutex -> g_proc_rw_mutex -> g_server_mutex. */
+extern void *g_proc_rw_mutex;
+
+static int elev_save_and_set_locked(struct elev_state *st) {
     int self = getpid();
-    st->valid = 0;
 
     intptr_t ucred = kernel_get_proc_ucred_fast((pid_t)self);
     if (ucred == 0) return -1;
@@ -211,6 +219,20 @@ int elev_save_and_set(struct elev_state *st) {
         kernel_copyin_fast(&st->saved_authid, ucred + 0x58, sizeof(st->saved_authid));
         return -1;
     }
+    return 0;
+}
+
+int elev_save_and_set(struct elev_state *st) {
+    st->valid = 0;
+    st->locked = 0;
+    int lrc = scePthreadMutexLock(&g_proc_rw_mutex);
+    st->locked = lrc == 0;
+    if (lrc != 0 && !PS5_MUTEX_RELOCK(lrc)) return -1;
+    if (elev_save_and_set_locked(st) != 0) {
+        if (st->locked) scePthreadMutexUnlock(&g_proc_rw_mutex);
+        st->locked = 0;
+        return -1;
+    }
     st->valid = 1;
     return 0;
 }
@@ -224,11 +246,16 @@ void elev_restore(struct elev_state *st) {
         kernel_copyin_fast(st->saved_caps, ucred + 0x60, 0x10);
     }
     st->valid = 0;
+    if (st->locked) scePthreadMutexUnlock(&g_proc_rw_mutex);
+    st->locked = 0;
 }
 
 long ptrace_elev(int op, int pid, void *addr, int data) {
     struct elev_state es;
-    if (elev_save_and_set(&es) != 0) return -1;
+    if (elev_save_and_set(&es) != 0) {
+        errno = EPERM;
+        return -1;
+    }
     errno = 0;
     long rc = ptrace_raw(op, pid, addr, data);
     int saved_errno = errno;

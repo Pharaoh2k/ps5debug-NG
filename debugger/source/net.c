@@ -4,6 +4,8 @@
 #include "sdk_shim.h"
 #include "net.h"
 
+#include <pthread.h>
+
 int net_send_all(int fd, const void *buf, int len) {
     const char *p = (const char *)buf;
     int left = len;
@@ -50,14 +52,21 @@ int net_select(int fd, void *readfds, void *writefds, void *exceptfds, void *tim
                                  (long)exceptfds, (long)timeout, 0L);
 }
 
+/* Serialize sceNetCtlInit/Term across threads and always terminate even when
+   sceNetCtlGetInfo fails so init references are not leaked. */
+static pthread_mutex_t g_netctl_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int net_get_ip_address(char *out) {
-    if (sceNetCtlInit() < 0) return -1;
-    uint8_t info[0x100];
-    int rc = sceNetCtlGetInfo(0xE, info);
-    if (rc < 0) return -1;
-    memcpy(out, info, 0x10);
-    sceNetCtlTerm();
-    return rc;
+    pthread_mutex_lock(&g_netctl_lock);
+    int rc = -1;
+    if (sceNetCtlInit() >= 0) {
+        uint8_t info[0x100];
+        rc = sceNetCtlGetInfo(0xE, info);
+        if (rc >= 0) memcpy(out, info, 0x10);
+        sceNetCtlTerm();
+    }
+    pthread_mutex_unlock(&g_netctl_lock);
+    return rc < 0 ? -1 : rc;
 }
 
 void *net_alloc_buffer(uint32_t size) {
