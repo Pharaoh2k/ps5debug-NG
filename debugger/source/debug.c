@@ -191,6 +191,7 @@ static inline void authid_restore_safe(uint64_t saved_authid) {
 }
 
 extern bool fw_uses_kernel_dbreg_path(void);
+extern bool fw_hwdbg_unsupported(void);
 extern bool kern_thread_step_walker(int pid);
 extern int  kern_get_dbregs(int pid, int lwpid, void *dbreg_buf);
 extern int  kern_set_dbregs(int pid, int lwpid, void *dbreg_buf);
@@ -225,6 +226,7 @@ extern void kern_thread_cache_flush(void);
 #define KERN_DBREG_SIZE    0xB8
 
 static long ptrace_setdbregs_full(int lwpid, const void *dbregs, bool elevated) {
+    if (fw_hwdbg_unsupported()) { errno = ENOTSUP; return -1; }
     uint64_t full[KERN_DBREG_SIZE / 8];
     memset(full, 0, sizeof(full));
     memcpy(full, dbregs, DBREG_BLOB_SIZE);
@@ -472,6 +474,10 @@ void debug_full_teardown(void *svc) {
     int *lwpids = NULL;
     int  count  = 0;
     int  we_stopped = 0;
+
+    if (fw_hwdbg_unsupported()) {
+        goto free_and_detach;
+    }
 
     int rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
     if (rc == -1) {
@@ -834,6 +840,7 @@ int debug_set_watchpoint_handle(int fd, struct cmd_packet *packet) {
     struct cmd_debug_watchpt_packet *wp =
         (struct cmd_debug_watchpt_packet *)packet->data;
     if (!wp) { net_send_int32(fd, CMD_DATA_NULL); return 1; }
+    if (fw_hwdbg_unsupported()) { net_send_int32(fd, CMD_ERROR); return 0; }
     if (wp->index > 3) { net_send_int32(fd, CMD_INVALID_INDEX); return 1; }
 
     struct elev_state es;
@@ -1150,6 +1157,7 @@ int debug_setdbregs_handle(int fd, struct cmd_packet *packet) {
     struct cmd_debug_setreg_packet *sp = (struct cmd_debug_setreg_packet *)packet->data;
     if (!sp) goto err;
     if (sp->length != DBREG_BLOB_SIZE) goto err;   /* as debug_setfsgsbase_handle */
+    if (fw_hwdbg_unsupported()) { net_send_int32(fd, CMD_ERROR); return 0; }
 
     net_send_int32(fd, CMD_SUCCESS);
     if (net_recv_all(fd, buf, DBREG_BLOB_SIZE, 1) < 0) goto err;

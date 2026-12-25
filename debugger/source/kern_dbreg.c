@@ -5,15 +5,29 @@
 #include "kern_rw_fast.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
 
 static uint32_t g_fw_cache = 0;
 
-bool fw_uses_kernel_dbreg_path(void) {
+static uint32_t fw_cached_version(void) {
     uint32_t fw = g_fw_cache;
     if (fw == 0) {
         fw = kernel_get_fw_version();
         g_fw_cache = fw;
     }
+    return fw;
+}
+
+/* On FW 14.xx, the hypervisor drops DR writes and faults the AMD DR-mask MSRs
+   (0xC0011027, 0xC0011019-101B, 0xC0011024-1026) in cpu_switch whenever
+   PCB_DBREGS is set, causing a kernel panic. Never write debug registers or
+   call PT_SETDBREGS on 14.xx+. */
+bool fw_hwdbg_unsupported(void) {
+    return (fw_cached_version() & 0xffff0000u) >= 0x14000000u;
+}
+
+bool fw_uses_kernel_dbreg_path(void) {
+    uint32_t fw = fw_cached_version();
     switch (fw & 0xffff0000u) {
     case 0x3000000u: case 0x3100000u: case 0x3200000u: case 0x3210000u:                 /* 3.00 3.10 3.20 3.21 */
     case 0x4000000u: case 0x4020000u: case 0x4030000u: case 0x4500000u: case 0x4510000u: /* 4.00 4.02 4.03 4.50 4.51 */
@@ -26,6 +40,8 @@ bool fw_uses_kernel_dbreg_path(void) {
     case 0x11000000u: case 0x11200000u: case 0x11400000u: case 0x11600000u:                    /* 11.00 11.20 11.40 11.60 */
     case 0x12000000u: case 0x12020000u: case 0x12200000u: case 0x12400000u: case 0x12600000u: case 0x12700000u: /* 12.00 12.02 12.20 12.40 12.60 12.70 */
     case 0x13000000u: case 0x13200000u: case 0x13400000u: case 0x13420000u: case 0x13600000u:  /* 13.00 13.20 13.40 13.42 13.60 */
+    case 0x14000000u: case 0x14100000u: case 0x14200000u: case 0x14220000u: case 0x14230000u:  /* 14.00 14.10 14.20 14.22 14.23 */
+    case 0x14400000u: case 0x14420000u:                                                        /* 14.40 14.42 */
         return true;
     default:
         return false;
@@ -125,6 +141,7 @@ int kern_get_dbregs(int pid, int lwpid, void *dbreg_buf) {
 }
 
 int kern_set_dbregs(int pid, int lwpid, void *dbreg_buf) {
+    if (fw_hwdbg_unsupported()) { errno = ENOTSUP; return 1; }
     if (pid == 0)        return 1;
     if (!dbreg_buf)      return 1;
 

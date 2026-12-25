@@ -6,6 +6,7 @@
 #include "kern_rw_fast.h"
 #include "debug_state.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <sys/mman.h>
 
@@ -91,8 +92,13 @@ static void rpc_mark_broken(void)
 }
 
 extern long __crt_syscall(long sysno, ...);
+extern bool fw_hwdbg_unsupported(void);
 
 long ptrace_raw(int op, int pid, void *addr, int data) {
+    if (op == PT_SETDBREGS && fw_hwdbg_unsupported()) {
+        errno = ENOTSUP;
+        return -1;
+    }
 
     return ps5debug_syscall(26 , (long)op, (long)pid, (long)addr, (long)data, 0L, 0L);
 }

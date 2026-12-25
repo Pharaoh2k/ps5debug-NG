@@ -146,6 +146,12 @@ static int install_kernel_patch(void)
         patch_addr = kbase + 0xD9C088ULL;
         fw_label = "FW 13.60";
         break;
+    case 0x14000000u: case 0x14100000u: case 0x14200000u:
+    case 0x14220000u: case 0x14230000u:
+    case 0x14400000u: case 0x14420000u:                                     /* 14.00 14.10 14.20 14.22 14.23 14.40 14.42 */
+        patch_addr = kbase + 0xDA4088ULL;
+        fw_label = "FW 14.x";
+        break;
     default:
         klog_printf("port_outer: kpatch SKIP - unsupported FW magic 0x%x\n", fw);
         return -1;
