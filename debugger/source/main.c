@@ -25,6 +25,7 @@ extern void free_client(void *svc);
 extern void shutdown_clients(void);
 extern void turboscan_startup_cleanup(void);
 extern int  dispatch_debug_events(void);
+extern volatile uint32_t g_debug_fast_poll;
 extern void *klog_server_thread(void *arg);
 extern int  g_klog_listen_fd;
 
@@ -72,11 +73,12 @@ static int handle_client(struct server_client *svc) {
     int fd = svc->fd;
     struct timeval tv;
     fd_set sfd;
+    unsigned int fast_polls = 0;
 
     while (1) {
 
         tv.tv_sec  = 0;
-        tv.tv_usec = 100;
+        tv.tv_usec = fast_polls > 0 ? 0 : 100;
         FD_ZERO(&sfd);
         FD_SET(fd, &sfd);
         errno = 0;
@@ -153,14 +155,25 @@ static int handle_client(struct server_client *svc) {
             scePthreadMutexLock(&g_proc_rw_mutex);
             scePthreadMutexLock(&g_server_mutex);
             int dde_rc = dispatch_debug_events();
+            if (!dde_rc && g_debug_fast_poll) {
+                g_debug_fast_poll = 0;
+                fast_polls = 64u;
+            }
+            if (g_debug_phase != DEBUG_PHASE_RUNNING) fast_polls = 0;
             scePthreadMutexUnlock(&g_server_mutex);
             scePthreadMutexUnlock(&g_proc_rw_mutex);
             scePthreadMutexUnlock(&g_debug_arbiter_mutex);
             if (dde_rc != 0) return 0;
+        } else {
+            fast_polls = 0;
         }
         if (errno == ECONNRESET) return 0;
 
-        sceKernelUsleep(svc->debugging ? 250 : 10000);
+        if (fast_polls > 0) {
+            fast_polls--;
+        } else {
+            sceKernelUsleep(svc->debugging ? 250 : 10000);
+        }
     }
 }
 

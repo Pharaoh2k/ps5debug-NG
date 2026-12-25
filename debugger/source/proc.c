@@ -583,6 +583,7 @@ int proc_read_handle(int fd, struct cmd_packet *packet) {
     while (length > 0x10000) {
         memset(data, 0, 0x10000);
         proc_read_mem(rp->pid, address, 0x10000, data);
+        sw_wp_unmask_exec_bytes(rp->pid, address, 0x10000, data);
         net_send_all(fd, data, 0x10000);
         address += 0x10000;
         length  -= 0x10000;
@@ -590,6 +591,7 @@ int proc_read_handle(int fd, struct cmd_packet *packet) {
     if (length > 0) {
         memset(data, 0, (size_t)length);
         proc_read_mem(rp->pid, address, length, data);
+        sw_wp_unmask_exec_bytes(rp->pid, address, length, data);
         net_send_all(fd, data, (int)length);
     }
 

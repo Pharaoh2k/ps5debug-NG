@@ -7,6 +7,9 @@
 #include "proc.h"
 #include "kern_rw_fast.h"
 #include "debug_state.h"
+#include "Zydis.h"
+
+volatile uint32_t g_debug_fast_poll;
 
 struct server_client {
     uint32_t active;
@@ -393,10 +396,1375 @@ static void debug_clear_breakpoint_slots(void *svc) {
     }
 }
 
+static void debug_clear_watchpoint_shadow(void *svc);
+
+/* =========================================================================
+ * FW 14.00+ Software & 4 KiB Page-Guard Watchpoints (slots 0..3)
+ *
+ * Strictly gated to fw_hwdbg_unsupported() (FW >= 14.00); FW 13.60 and below
+ * never execute any code in this subsystem.
+ *   - EXEC (breaktype 0): managed INT3 trap with T_TRCTRAP (10) attribution
+ *     and transparent 0xCC unmasking in proc_read_handle().
+ *   - WRONLY (breaktype 1): 4 KiB sub-page guard (PG_RW clear on watched 4K,
+ *     restored on non-watched cow-safe 4K sub-pages), zero-mprotect DMAP
+ *     unprotect, and single SYS_mprotect(PROT_READ) re-arm TLB shootdown.
+ *   - RDWR (breaktype 3): 4 KiB PG_U=0 sub-page guard on writable pages with
+ *     automatic self-check fallback to 16 KiB PROT_NONE.
+ * ========================================================================= */
+#define SW_WP_PAGE_SIZE       0x4000ULL
+#define SW_WP_PAGE_MASK       (~(SW_WP_PAGE_SIZE - 1ULL))
+#define SW_WP_SYS_MPROTECT    74
+#define SW_WP_NID_SYSCALL     "W0xkN0+ZkCE"
+#define SW_WP_HOLD_INLINE_MAX 256
+#define SW_WP_CLIENT_SUSP_MAX 256
+
+struct sw_watchpoint {
+    uint8_t  enabled;
+    uint8_t  breaktype;       /* 0 = EXEC, 1 = WRITE, 3 = RW */
+    uint8_t  length_code;     /* 0..3 -> 1, 2, 8, 4 */
+    uint8_t  width;
+    uint64_t address;
+    uint8_t  exec_saved_byte;
+    uint8_t  exec_armed;
+    uint64_t page_base;
+};
+
+struct sw_wp_page {
+    uint8_t  active;
+    uint8_t  fast_4k_ok;       /* 1 if split 16 KiB vm_entry + 4 leaf PTEs resolved */
+    uint8_t  rw_pgu_mode;      /* 1 if RDWR uses 4 KiB PG_U=0 instead of 16 KiB PROT_NONE */
+    uint8_t  cow_safe_mask;    /* bit k = 4 KiB sub-page k was present+RW before arm */
+    uint64_t page_base;
+    int      orig_prot;
+    int      armed_prot;
+    uint64_t vm_entry_kaddr;
+    uint64_t pte_kaddr[4];
+};
+
+struct sw_wp_hold_set {
+    uint32_t  inline_lwps[SW_WP_HOLD_INLINE_MAX];
+    uint32_t *heap_lwps;
+    int       cap;
+    int       count;
+    uint32_t  ack_lwp;
+};
+
+struct sw_wp_retired_segv {
+    uint32_t lwpid;
+    uint64_t page_base;
+    struct sw_wp_retired_segv *next;
+};
+
+struct sw_wp_perf {
+    uint32_t last_sec;
+    uint32_t faults;
+    uint32_t hits;
+    uint32_t fp;
+    uint64_t hold_us;
+    uint64_t unprot_us;
+    uint64_t step_us;
+    uint64_t rearm_us;
+    uint64_t rel_us;
+};
+
+static struct sw_watchpoint     g_sw_wp[4];
+static struct sw_wp_page        g_sw_pg[4];
+static struct sw_wp_perf        g_sw_perf;
+static struct sw_wp_retired_segv *g_sw_retired_segv;
+static int                      g_sw_syscall_pid;
+static uint64_t                 g_sw_syscall_addr;
+static uint32_t                 g_sw_client_susp[SW_WP_CLIENT_SUSP_MAX];
+static int                      g_sw_client_susp_n;
+
+static inline uint64_t sw_wp_now_us(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+static void sw_wp_perf_account(int is_hit, uint64_t hold_us, uint64_t unprot_us,
+                               uint64_t step_us, uint64_t rearm_us, uint64_t rel_us) {
+#if PS5DEBUG_WRITE_DIAGNOSTICS
+    g_sw_perf.faults++;
+    if (is_hit) g_sw_perf.hits++;
+    else g_sw_perf.fp++;
+    g_sw_perf.hold_us   += hold_us;
+    g_sw_perf.unprot_us += unprot_us;
+    g_sw_perf.step_us   += step_us;
+    g_sw_perf.rearm_us  += rearm_us;
+    g_sw_perf.rel_us    += rel_us;
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    if (g_sw_perf.last_sec == 0) {
+        g_sw_perf.last_sec = (uint32_t)now.tv_sec;
+    } else if ((uint32_t)now.tv_sec != g_sw_perf.last_sec) {
+        klog_printf("[sw_wp] 1s: faults=%u hits=%u fp=%u hold=%llums unprot=%llums "
+                    "step=%llums rearm=%llums rel=%llums\n",
+                    g_sw_perf.faults, g_sw_perf.hits, g_sw_perf.fp,
+                    (unsigned long long)(g_sw_perf.hold_us / 1000ULL),
+                    (unsigned long long)(g_sw_perf.unprot_us / 1000ULL),
+                    (unsigned long long)(g_sw_perf.step_us / 1000ULL),
+                    (unsigned long long)(g_sw_perf.rearm_us / 1000ULL),
+                    (unsigned long long)(g_sw_perf.rel_us / 1000ULL));
+        memset(&g_sw_perf, 0, sizeof(g_sw_perf));
+        g_sw_perf.last_sec = (uint32_t)now.tv_sec;
+    }
+#else
+    (void)is_hit; (void)hold_us; (void)unprot_us;
+    (void)step_us; (void)rearm_us; (void)rel_us;
+#endif
+}
+
+static int sw_wp_is_client_suspended(uint32_t lwpid) {
+    for (int i = 0; i < g_sw_client_susp_n; i++) {
+        if (g_sw_client_susp[i] == lwpid) return 1;
+    }
+    return 0;
+}
+
+static void sw_wp_mark_client_suspended(uint32_t lwpid, int suspended) {
+    if (!fw_hwdbg_unsupported() || !lwpid) return;
+    for (int i = 0; i < g_sw_client_susp_n; i++) {
+        if (g_sw_client_susp[i] == lwpid) {
+            if (!suspended) {
+                g_sw_client_susp[i] = g_sw_client_susp[g_sw_client_susp_n - 1];
+                g_sw_client_susp_n--;
+            }
+            return;
+        }
+    }
+    if (suspended && g_sw_client_susp_n < SW_WP_CLIENT_SUSP_MAX) {
+        g_sw_client_susp[g_sw_client_susp_n++] = lwpid;
+    }
+}
+
+static void sw_wp_forget_retired_segvs(void) {
+    while (g_sw_retired_segv) {
+        struct sw_wp_retired_segv *p = g_sw_retired_segv;
+        g_sw_retired_segv = p->next;
+        free(p);
+    }
+}
+
+static void sw_wp_reset_state(void) {
+    memset(g_sw_wp, 0, sizeof(g_sw_wp));
+    memset(g_sw_pg, 0, sizeof(g_sw_pg));
+    memset(&g_sw_perf, 0, sizeof(g_sw_perf));
+    sw_wp_forget_retired_segvs();
+    g_sw_syscall_pid   = 0;
+    g_sw_syscall_addr  = 0;
+    g_sw_client_susp_n = 0;
+    g_debug_fast_poll  = 0;
+}
+
+static int sw_wp_has_active_pages(void) {
+    for (int i = 0; i < 4; i++)
+        if (g_sw_pg[i].active) return 1;
+    return 0;
+}
+
+static struct sw_wp_page *sw_wp_find_page(uint64_t page_base) {
+    for (int i = 0; i < 4; i++) {
+        if (g_sw_pg[i].active && g_sw_pg[i].page_base == page_base)
+            return &g_sw_pg[i];
+    }
+    return NULL;
+}
+
+static struct sw_wp_page *sw_wp_alloc_page(uint64_t page_base, int orig_prot) {
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_pg[i].active) {
+            memset(&g_sw_pg[i], 0, sizeof(g_sw_pg[i]));
+            g_sw_pg[i].active     = 1;
+            g_sw_pg[i].page_base  = page_base;
+            g_sw_pg[i].orig_prot  = orig_prot;
+            g_sw_pg[i].armed_prot = orig_prot;
+            return &g_sw_pg[i];
+        }
+    }
+    return NULL;
+}
+
+static void sw_wp_hold_init(struct sw_wp_hold_set *hs) {
+    hs->heap_lwps = NULL;
+    hs->cap       = SW_WP_HOLD_INLINE_MAX;
+    hs->count     = 0;
+    hs->ack_lwp   = 0;
+}
+
+static uint32_t *sw_wp_hold_buf(struct sw_wp_hold_set *hs) {
+    return hs->heap_lwps ? hs->heap_lwps : hs->inline_lwps;
+}
+
+static int sw_wp_hold_contains(const struct sw_wp_hold_set *hs, uint32_t lwpid) {
+    const uint32_t *buf = hs->heap_lwps ? hs->heap_lwps : hs->inline_lwps;
+    for (int i = 0; i < hs->count; i++) {
+        if (buf[i] == lwpid) return 1;
+    }
+    return 0;
+}
+
+static int sw_wp_hold_record(struct sw_wp_hold_set *hs, uint32_t lwpid) {
+    if (sw_wp_hold_contains(hs, lwpid)) return 0;
+    if (hs->count >= hs->cap) {
+        int new_cap = hs->cap * 2;
+        uint32_t *nb = (uint32_t *)malloc((size_t)new_cap * sizeof(uint32_t));
+        if (!nb) return 1;
+        memcpy(nb, sw_wp_hold_buf(hs), (size_t)hs->count * sizeof(uint32_t));
+        if (hs->heap_lwps) free(hs->heap_lwps);
+        hs->heap_lwps = nb;
+        hs->cap       = new_cap;
+    }
+    sw_wp_hold_buf(hs)[hs->count++] = lwpid;
+    return 0;
+}
+
+static int sw_wp_hold_add(struct sw_wp_hold_set *hs, uint32_t lwpid) {
+    if (!lwpid || sw_wp_is_client_suspended(lwpid) || sw_wp_hold_contains(hs, lwpid))
+        return 0;
+    if (ptrace_elev(PT_SUSPEND, (int)lwpid, NULL, 0) != 0 && errno != ESRCH)
+        return 1;
+    return sw_wp_hold_record(hs, lwpid);
+}
+
+static int sw_wp_hold_siblings(int pid, struct sw_wp_hold_set *hs, uint32_t owner) {
+    struct elev_state es;
+    if (elev_save_and_set(&es) != 0) return 1;
+
+    int count = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+    if (count <= 0 || count > 0x1FFFFFFF) {
+        elev_restore(&es);
+        return 1;
+    }
+
+    uint32_t stack_list[SW_WP_HOLD_INLINE_MAX];
+    uint32_t *lwpids = (count <= SW_WP_HOLD_INLINE_MAX)
+        ? stack_list
+        : (uint32_t *)net_alloc_buffer((unsigned long)((size_t)count * sizeof(uint32_t)));
+    if (!lwpids) {
+        elev_restore(&es);
+        return 1;
+    }
+
+    int listed = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
+    int failed = (listed <= 0 || listed > count);
+    for (int i = 0; !failed && i < listed; i++) {
+        uint32_t lw = lwpids[i];
+        if (lw == owner || sw_wp_is_client_suspended(lw) || sw_wp_hold_contains(hs, lw))
+            continue;
+        errno = 0;
+        if (ptrace_raw(PT_SUSPEND, (int)lw, NULL, 0) != 0 && errno != ESRCH) {
+            failed = 1;
+            break;
+        }
+        if (sw_wp_hold_record(hs, lw) != 0) {
+            failed = 1;
+            break;
+        }
+    }
+    if (lwpids != stack_list) free(lwpids);
+    elev_restore(&es);
+    return failed;
+}
+
+static int sw_wp_release_siblings(struct sw_wp_hold_set *hs, uint32_t cont_lwp) {
+    int rc = 0;
+    if (hs->count > 0 || cont_lwp != 0) {
+        struct elev_state es;
+        if (elev_save_and_set(&es) != 0) {
+            rc = 1;
+        } else {
+            uint32_t *buf = sw_wp_hold_buf(hs);
+            for (int i = 0; i < hs->count; i++) {
+                errno = 0;
+                if (ptrace_raw(PT_RESUME, (int)buf[i], NULL, 0) != 0 && errno != ESRCH)
+                    rc = 1;
+            }
+            if (rc == 0 && cont_lwp != 0) {
+                if (ptrace_raw(PT_CONTINUE, (int)cont_lwp, (void *)1, 0) != 0)
+                    rc = 1;
+            }
+            elev_restore(&es);
+        }
+    }
+    if (hs->heap_lwps) {
+        free(hs->heap_lwps);
+        hs->heap_lwps = NULL;
+    }
+    hs->cap   = SW_WP_HOLD_INLINE_MAX;
+    hs->count = 0;
+    return rc;
+}
+
+static inline int sw_wp_kptr_valid(uint64_t addr) {
+    return (addr >> 47) == 0x1FFFFULL;
+}
+
+/* Capture which 4 KiB sub-pages inside page_base are already PRESENT + RW
+ * before arming PROT_READ, so we never bypass Copy-on-Write on .data pages. */
+static uint8_t sw_wp_capture_cow_safe_mask(int pid, uint64_t page_base) {
+    uint8_t mask = 0;
+    for (int k = 0; k < 4; k++) {
+        uint64_t phys = 0, pgsz = 0, pte = 0;
+        int lvl = -1;
+        if (proc_ptwalk_probe((uint32_t)pid, page_base + (uint64_t)k * 0x1000ULL,
+                              &phys, &lvl, &pgsz, &pte) == 0
+            && (pte & 1ULL) && (pte & 2ULL)) {
+            mask |= (uint8_t)(1u << k);
+        }
+    }
+    return mask;
+}
+
+static uint64_t sw_wp_find_split_vmentry(int pid, uint64_t page_base) {
+    intptr_t kproc = kernel_get_proc_fast((pid_t)pid);
+    if (!kproc) return 0;
+    uint64_t vmspace = 0;
+    if (kernel_copyout_fast(kproc + 0x200, &vmspace, 8) != 0
+        || !sw_wp_kptr_valid(vmspace)) return 0;
+    uint64_t cur = 0;
+    if (kernel_copyout_fast((intptr_t)(vmspace + 8), &cur, 8) != 0) return 0;
+    for (int guard = 0; cur && cur != vmspace && guard < 65536; guard++) {
+        if (!sw_wp_kptr_valid(cur)) return 0;
+        uint64_t hdr[6];
+        if (kernel_copyout_fast((intptr_t)cur, hdr, sizeof(hdr)) != 0) return 0;
+        uint64_t start = hdr[4]; /* +0x20 */
+        uint64_t end   = hdr[5]; /* +0x28 */
+        if (start == page_base && end == page_base + SW_WP_PAGE_SIZE)
+            return cur;
+        if (start > page_base) break;
+        cur = hdr[1]; /* +0x08 next */
+    }
+    return 0;
+}
+
+static void sw_wp_refresh_fast_4k(int pid, struct sw_wp_page *pg) {
+    pg->fast_4k_ok     = 0;
+    pg->vm_entry_kaddr = 0;
+    memset(pg->pte_kaddr, 0, sizeof(pg->pte_kaddr));
+    if (pg->armed_prot == 0 && !pg->rw_pgu_mode) return;
+    uint64_t ent = sw_wp_find_split_vmentry(pid, pg->page_base);
+    if (!ent) return;
+    for (int k = 0; k < 4; k++) {
+        uint64_t kaddr = 0, val = 0;
+        int lvl = -1;
+        if (proc_ptwalk_leaf_addr((uint32_t)pid,
+                                  pg->page_base + (uint64_t)k * 0x1000ULL,
+                                  &kaddr, &val, &lvl) != 0 || lvl != 3)
+            return;
+        pg->pte_kaddr[k] = kaddr;
+    }
+    pg->vm_entry_kaddr = ent;
+    pg->fast_4k_ok     = 1;
+}
+
+static void sw_wp_subpage_masks(uint64_t page_base,
+                                uint8_t *out_wronly, uint8_t *out_rdwr) {
+    uint8_t wm = 0, rm = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype == 0) continue;
+        if (g_sw_wp[i].page_base != page_base) continue;
+        uint64_t off_start = g_sw_wp[i].address - page_base;
+        uint64_t off_end   = off_start + g_sw_wp[i].width - 1;
+        uint8_t bits = (uint8_t)((1u << (off_start >> 12)) | (1u << (off_end >> 12)));
+        if (g_sw_wp[i].breaktype == 3) rm |= bits;
+        else wm |= bits;
+    }
+    if (out_wronly) *out_wronly = wm;
+    if (out_rdwr)   *out_rdwr   = rm;
+}
+
+static void sw_wp_restore_all_pgu(struct sw_wp_page *pg) {
+    if (!pg || !pg->fast_4k_ok) return;
+    for (int k = 0; k < 4; k++) {
+        uint64_t pte = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) == 0
+            && (pte & 1ULL) && !(pte & 4ULL)) {
+            uint64_t u_pte = pte | 4ULL;
+            (void)kernel_copyin_fast(&u_pte, (intptr_t)pg->pte_kaddr[k], 8);
+        }
+    }
+}
+
+static void sw_wp_apply_4k_wronly_subpages(struct sw_wp_page *pg) {
+    if (!pg || !pg->fast_4k_ok || pg->armed_prot == 0) return;
+    uint8_t wm = 0, rm = 0;
+    sw_wp_subpage_masks(pg->page_base, &wm, &rm);
+    uint8_t watched_mask = wm | rm;
+    for (int k = 0; k < 4; k++) {
+        if (!(pg->cow_safe_mask & (1u << k))) continue;
+        if (watched_mask & (1u << k)) continue;
+        uint64_t pte = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) == 0
+            && (pte & 1ULL) && !(pte & 2ULL)) {
+            uint64_t rw_pte = pte | 2ULL;
+            (void)kernel_copyin_fast(&rw_pte, (intptr_t)pg->pte_kaddr[k], 8);
+        }
+    }
+}
+
+static int sw_wp_fast_unprotect(struct sw_wp_page *pg, uint64_t fault_addr) {
+    if (!pg || !pg->fast_4k_ok) return 1;
+    if (pg->armed_prot == 0 && !pg->rw_pgu_mode) return 1;
+    int sub = (int)((fault_addr - pg->page_base) >> 12);
+    if (sub < 0 || sub > 3) return 1;
+    uint8_t prot = (uint8_t)pg->orig_prot;
+    if (kernel_copyin_fast(&prot, (intptr_t)(pg->vm_entry_kaddr + 0x64), 1) != 0)
+        return 1;
+    uint64_t pte = 0;
+    if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[sub], &pte, 8) != 0)
+        return 1;
+    uint64_t need = pg->rw_pgu_mode ? 6ULL : 2ULL;
+    if ((pte & 1ULL) && ((pte & need) != need)) {
+        uint64_t next_pte = pte | need;
+        if (kernel_copyin_fast(&next_pte, (intptr_t)pg->pte_kaddr[sub], 8) != 0)
+            return 1;
+    }
+    return 0;
+}
+
+static uint64_t sw_wp_resolve_syscall_gadget(int pid) {
+    if (g_sw_syscall_pid == pid && g_sw_syscall_addr != 0)
+        return g_sw_syscall_addr;
+    uint64_t nid_addr = kernel_dynlib_resolve_fast(pid, 1, SW_WP_NID_SYSCALL);
+    if (!nid_addr)
+        nid_addr = kernel_dynlib_resolve_fast(pid, 0x2001, SW_WP_NID_SYSCALL);
+    if (!nid_addr) return 0;
+
+    uint64_t gadget = nid_addr + 0x0A;
+    uint8_t stub[0x20];
+    if (proc_read_mem_status((uint32_t)pid, nid_addr, sizeof(stub), stub) == 0) {
+        if (!(stub[0x0A] == 0x0Fu && stub[0x0B] == 0x05u)) {
+            for (size_t k = 0; k + 1 < sizeof(stub); k++) {
+                if (stub[k] == 0x0Fu && stub[k + 1] == 0x05u) {
+                    gadget = nid_addr + k;
+                    break;
+                }
+            }
+        }
+    }
+    g_sw_syscall_pid  = pid;
+    g_sw_syscall_addr = gadget;
+    return gadget;
+}
+
+static int sw_wp_target_mprotect(int pid, struct sw_wp_hold_set *outer_hs,
+                                 uint32_t borrower, uint64_t page_base, int prot) {
+    uint64_t syscall_addr = sw_wp_resolve_syscall_gadget(pid);
+    if (!syscall_addr) {
+        klog_printf("[sw_wp] pid=%d failed to resolve libkernel syscall gadget\n", pid);
+        return 1;
+    }
+
+    struct sw_wp_hold_set local_hs;
+    sw_wp_hold_init(&local_hs);
+    struct sw_wp_hold_set *hs = outer_hs ? outer_hs : &local_hs;
+    int owns_hs = (outer_hs == NULL);
+    int temp_resumed_client_hold = 0;
+
+    if (owns_hs) {
+        if (!borrower) {
+            uint8_t li[160] = {0};
+            if (ptrace_elev(PT_LWPINFO, pid, li, sizeof(li)) == 0 && *(uint32_t *)li) {
+                borrower    = *(uint32_t *)li;
+                hs->ack_lwp = borrower;
+            }
+        }
+        if (!borrower) {
+            int count = (int)ptrace_elev(PT_GETNUMLWPS, pid, NULL, 0);
+            if (count > 0 && count <= 0x1FFFFFFF) {
+                uint32_t *lwps = (uint32_t *)net_alloc_buffer((unsigned long)((size_t)count * sizeof(*lwps)));
+                if (lwps) {
+                    int n = (int)ptrace_elev(PT_GETLWPLIST, pid, lwps, count);
+                    for (int i = 0; i < n; i++) {
+                        if (!sw_wp_is_client_suspended(lwps[i])) {
+                            borrower = lwps[i];
+                            break;
+                        }
+                    }
+                    if (!borrower && n > 0) borrower = lwps[0];
+                    free(lwps);
+                }
+            }
+        }
+        if (!borrower) return 1;
+        if (sw_wp_hold_siblings(pid, hs, borrower) != 0) {
+            (void)sw_wp_release_siblings(hs, 0);
+            return 1;
+        }
+        if (sw_wp_is_client_suspended(borrower)) {
+            if (ptrace_elev(PT_RESUME, (int)borrower, NULL, 0) != 0) {
+                (void)sw_wp_release_siblings(hs, 0);
+                return 1;
+            }
+            temp_resumed_client_hold = 1;
+        }
+    } else if (!borrower) {
+        return 1;
+    }
+
+    struct reg saved, mod;
+    memset(&saved, 0, sizeof(saved));
+    int failed = 0;
+    int syscall_ok = 0;
+    int step_armed = 0;
+
+    {
+        struct elev_state es;
+        if (elev_save_and_set(&es) != 0) {
+            failed = 1;
+        } else {
+            if (ptrace_raw(PT_GETREGS, (int)borrower, &saved, 0) != 0) {
+                failed = 1;
+            } else {
+                mod = saved;
+                mod.r_rip     = (int64_t)syscall_addr;
+                mod.r_rax     = (int64_t)SW_WP_SYS_MPROTECT;
+                mod.r_rdi     = (int64_t)page_base;
+                mod.r_rsi     = (int64_t)SW_WP_PAGE_SIZE;
+                mod.r_rdx     = (int64_t)(unsigned int)prot;
+                mod.r_r10     = 0;
+                mod.r_r8      = 0;
+                mod.r_r9      = 0;
+                mod.r_rflags &= ~(0x500LL);
+                if (ptrace_raw(PT_SETREGS, (int)borrower, &mod, 0) != 0) {
+                    failed = 1;
+                } else {
+                    uint32_t ack = hs->ack_lwp;
+                    if (!ack) {
+                        uint8_t li[160] = {0};
+                        if (ptrace_raw(PT_LWPINFO, pid, li, sizeof(li)) == 0)
+                            ack = *(uint32_t *)li;
+                    }
+                    if (!ack || ack == borrower) {
+                        failed = ptrace_raw(PT_STEP, (int)borrower, (void *)1, 0) != 0;
+                    } else if (ptrace_raw(PT_SETSTEP, (int)borrower, NULL, 0) != 0) {
+                        failed = 1;
+                    } else if (ptrace_raw(PT_CONTINUE, (int)ack, (void *)1, 0) != 0) {
+                        failed = 1;
+                    }
+                    if (!failed) {
+                        step_armed  = 1;
+                        hs->ack_lwp = 0;
+                    }
+                }
+            }
+            elev_restore(&es);
+        }
+    }
+
+    unsigned int polls_left = failed ? 0 : 64u;
+    struct timeval started, now;
+    gettimeofday(&started, NULL);
+
+    int restored_in_loop = 0;
+    while (!failed) {
+        gettimeofday(&now, NULL);
+        int64_t elapsed = ((int64_t)now.tv_sec - started.tv_sec) * 1000000
+                        + (int64_t)now.tv_usec - started.tv_usec;
+        if (elapsed >= 200000 || elapsed < 0) { failed = 1; break; }
+        int status = 0;
+        int wr = wait4(pid, &status, WNOHANG, NULL);
+        if (wr < 0) { failed = 1; break; }
+        if (!wr) {
+            if (polls_left) polls_left--;
+            else if (elapsed < 2000) scePthreadYield();
+            else sceKernelUsleep(50);
+            continue;
+        }
+        if (((status >> 8) & 0xFF) == SIGKILL || WIFEXITED(status) || WIFSIGNALED(status)) {
+            failed = 1;
+            break;
+        }
+        uint8_t li[160] = {0};
+        struct reg after;
+        uint32_t hit_lwp = 0;
+        int is_borrower = 0;
+        {
+            struct elev_state es;
+            if (elev_save_and_set(&es) != 0) {
+                failed = 1;
+            } else {
+                if (ptrace_raw(PT_LWPINFO, pid, li, sizeof(li)) != 0
+                    || !(hit_lwp = *(uint32_t *)li)) {
+                    failed = 1;
+                } else if (hit_lwp == borrower) {
+                    is_borrower = 1;
+                    if (ptrace_raw(PT_GETREGS, (int)borrower, &after, 0) != 0) {
+                        failed = 1;
+                    } else {
+                        if (step_armed) {
+                            if (ptrace_raw(PT_CLEARSTEP, (int)borrower, NULL, 0) == 0 || errno == ESRCH)
+                                step_armed = 0;
+                            else
+                                failed = 1;
+                        }
+                        if (ptrace_raw(PT_SETREGS, (int)borrower, &saved, 0) != 0 && errno != ESRCH)
+                            failed = 1;
+                        if (temp_resumed_client_hold) {
+                            if (ptrace_raw(PT_SUSPEND, (int)borrower, NULL, 0) != 0 && errno != ESRCH)
+                                failed = 1;
+                        }
+                        restored_in_loop = 1;
+                    }
+                }
+                elev_restore(&es);
+            }
+        }
+        if (failed) break;
+        hs->ack_lwp = hit_lwp;
+        if (is_borrower) {
+            uint64_t after_rip = (uint64_t)after.r_rip;
+            uint64_t after_rax = (uint64_t)after.r_rax;
+            uint64_t after_efl = (uint64_t)after.r_rflags;
+            if (after_rip == syscall_addr + 2) {
+                syscall_ok = ((after_efl & 1ULL) == 0 && after_rax == 0);
+            } else if (after_rip > syscall_addr + 2 && after_rip <= syscall_addr + 8) {
+                syscall_ok = (after_rax == 0);
+            } else {
+                klog_printf("[sw_wp] mprotect step unexpected rip=0x%llx (sys=0x%llx) rax=0x%llx\n",
+                            (unsigned long long)after_rip,
+                            (unsigned long long)syscall_addr,
+                            (unsigned long long)after_rax);
+            }
+            break;
+        }
+        if (sw_wp_hold_add(hs, hit_lwp) != 0
+            || ptrace_elev(PT_CONTINUE, (int)hit_lwp, (void *)1, 0) != 0) {
+            failed = 1;
+            break;
+        }
+        hs->ack_lwp = 0;
+    }
+
+    if (!restored_in_loop) {
+        struct elev_state es;
+        if (elev_save_and_set(&es) == 0) {
+            if (step_armed) (void)ptrace_raw(PT_CLEARSTEP, (int)borrower, NULL, 0);
+            (void)ptrace_raw(PT_SETREGS, (int)borrower, &saved, 0);
+            if (temp_resumed_client_hold)
+                (void)ptrace_raw(PT_SUSPEND, (int)borrower, NULL, 0);
+            elev_restore(&es);
+        }
+    }
+    if (owns_hs) {
+        if (sw_wp_release_siblings(hs, 0) != 0) failed = 1;
+    }
+
+    if (failed || !syscall_ok) {
+        klog_printf("[sw_wp] mprotect pid=%d page=0x%llx prot=%d failed=%d ok=%d\n",
+                    pid, (unsigned long long)page_base, prot, failed, syscall_ok);
+        return 1;
+    }
+    return 0;
+}
+
+static int sw_wp_rearm_4k_pgu(int pid, struct sw_wp_hold_set *hs,
+                              uint32_t owner, struct sw_wp_page *pg) {
+    if (!pg || !pg->fast_4k_ok || !(pg->orig_prot & 2)) return 1;
+    uint8_t wm = 0, rm = 0;
+    sw_wp_subpage_masks(pg->page_base, &wm, &rm);
+    if (rm == 0 || (rm & ~pg->cow_safe_mask) != 0) return 1;
+
+    uint8_t orig = (uint8_t)pg->orig_prot;
+    if (kernel_copyin_fast(&orig, (intptr_t)(pg->vm_entry_kaddr + 0x64), 1) != 0)
+        return 1;
+    for (int k = 0; k < 4; k++) {
+        uint64_t pte = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) != 0)
+            return 1;
+        if (!(pte & 1ULL)) {
+            if (rm & (1u << k)) return 1;
+            continue;
+        }
+        uint64_t want = (rm & (1u << k)) ? ((pte | 2ULL) & ~4ULL) : (pte | 4ULL);
+        if (want != pte
+            && kernel_copyin_fast(&want, (intptr_t)pg->pte_kaddr[k], 8) != 0)
+            return 1;
+    }
+
+    if (sw_wp_target_mprotect(pid, hs, owner, pg->page_base,
+                              pg->orig_prot & ~2) != 0) {
+        sw_wp_restore_all_pgu(pg);
+        return 1;
+    }
+
+    for (int k = 0; k < 4; k++) {
+        if (!(rm & (1u << k))) continue;
+        uint64_t pte = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) != 0
+            || !(pte & 1ULL) || (pte & 4ULL)) {
+            klog_printf("[sw_wp] pmap_protect reset PG_U on sub=%d (pte=0x%llx); using 16K PROT_NONE\n",
+                        k, (unsigned long long)pte);
+            sw_wp_restore_all_pgu(pg);
+            return 1;
+        }
+    }
+
+    uint8_t zero_prot = 0;
+    if (kernel_copyin_fast(&zero_prot, (intptr_t)(pg->vm_entry_kaddr + 0x64), 1) != 0) {
+        sw_wp_restore_all_pgu(pg);
+        return 1;
+    }
+
+    uint8_t any_watched = wm | rm;
+    for (int k = 0; k < 4; k++) {
+        if (!(pg->cow_safe_mask & (1u << k))) continue;
+        if (any_watched & (1u << k)) continue;
+        uint64_t pte = 0;
+        if (kernel_copyout_fast((intptr_t)pg->pte_kaddr[k], &pte, 8) == 0
+            && (pte & 1ULL) && !(pte & 2ULL)) {
+            uint64_t rw_pte = pte | 2ULL;
+            (void)kernel_copyin_fast(&rw_pte, (intptr_t)pg->pte_kaddr[k], 8);
+        }
+    }
+    return 0;
+}
+
+static int sw_wp_owns_exec_addr(uint64_t addr) {
+    if (!fw_hwdbg_unsupported() || !addr) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (g_sw_wp[i].enabled && g_sw_wp[i].exec_armed
+            && g_sw_wp[i].address == addr)
+            return 1;
+    }
+    return 0;
+}
+
+static int sw_wp_find_exec_slot(uint64_t addr) {
+    if (!fw_hwdbg_unsupported() || !addr) return -1;
+    for (int i = 0; i < 4; i++) {
+        if (g_sw_wp[i].enabled && g_sw_wp[i].exec_armed
+            && g_sw_wp[i].address == addr)
+            return i;
+    }
+    return -1;
+}
+
+void sw_wp_unmask_exec_bytes(uint32_t pid, uint64_t addr, uint64_t len, void *buf) {
+    if (!fw_hwdbg_unsupported() || !g_debug_attached || !curdbgctx
+        || !buf || len == 0 || DBGCTX()->pid != pid)
+        return;
+    uint64_t end = addr + len;
+    if (end < addr) return;
+    uint8_t *out = (uint8_t *)buf;
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled || !g_sw_wp[i].exec_armed) continue;
+        uint64_t wa = g_sw_wp[i].address;
+        if (wa >= addr && wa < end)
+            out[wa - addr] = g_sw_wp[i].exec_saved_byte;
+    }
+}
+
+static void sw_wp_update_shadow_dbreg(void) {
+    if (!curdbgctx) return;
+    struct dbreg shadow;
+    memset(&shadow, 0, sizeof(shadow));
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled) continue;
+        shadow.dr[i] = g_sw_wp[i].address;
+        shadow.dr[7] |= (3ULL << (2 * i))
+            | ((uint64_t)(g_sw_wp[i].breaktype | (4u * g_sw_wp[i].length_code))
+               << (16 + 4 * i));
+    }
+    *(struct dbreg *)((char *)curdbgctx + 0x2D8) = shadow;
+}
+
+static void sw_wp_fill_shadow_dbreg(struct dbreg *out, uint64_t dr6_mask) {
+    if (!out) return;
+    if (curdbgctx)
+        *out = *(struct dbreg *)((char *)curdbgctx + 0x2D8);
+    else
+        memset(out, 0, sizeof(*out));
+    out->dr[6] = dr6_mask;
+}
+
+static int sw_wp_near_any_slot(uint64_t page_base, uint64_t fault_addr) {
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype == 0) continue;
+        if (g_sw_wp[i].page_base != page_base) continue;
+        uint64_t lo = g_sw_wp[i].address >= 64 ? g_sw_wp[i].address - 64 : 0;
+        uint64_t hi = g_sw_wp[i].address + g_sw_wp[i].width;
+        if (fault_addr >= lo && fault_addr < hi) return 1;
+    }
+    return 0;
+}
+
+static void sw_wp_record_retired_segvs(int pid, uint64_t page_base) {
+    int count = (int)ptrace_elev(PT_GETNUMLWPS, pid, NULL, 0);
+    if (count <= 0 || count > 0x1FFFFFFF) return;
+    uint32_t *lwpids = (uint32_t *)net_alloc_buffer((unsigned long)((size_t)count * sizeof(*lwpids)));
+    if (!lwpids) return;
+    int listed = (int)ptrace_elev(PT_GETLWPLIST, pid, lwpids, count);
+    for (int i = 0; i < listed && i < count; i++) {
+        uint8_t li[160] = {0};
+        if (ptrace_elev(PT_LWPINFO, (int)lwpids[i], li, sizeof(li)) != 0) continue;
+        if (*(uint32_t *)li != lwpids[i]) continue;
+        if (*(int32_t *)(li + 4) != 1 || !(*(uint32_t *)(li + 8) & 0x20)) continue;
+        if (*(int32_t *)(li + 0x30) != SIGSEGV || *(int32_t *)(li + 0x38) != 2) continue;
+        uint64_t fa = *(uint64_t *)(li + 0x48);
+        if ((fa & SW_WP_PAGE_MASK) != page_base) continue;
+        struct sw_wp_retired_segv *r = (struct sw_wp_retired_segv *)malloc(sizeof(*r));
+        if (!r) break;
+        r->lwpid     = lwpids[i];
+        r->page_base = page_base;
+        r->next      = g_sw_retired_segv;
+        g_sw_retired_segv = r;
+    }
+    free(lwpids);
+}
+
+static int sw_wp_consume_retired_segv_raw(uint32_t lwpid, uint64_t fault_addr) {
+    if (!fw_hwdbg_unsupported() || !g_sw_retired_segv) return 0;
+    uint64_t page_base = fault_addr & SW_WP_PAGE_MASK;
+    struct sw_wp_retired_segv **link = &g_sw_retired_segv;
+    while (*link) {
+        if ((*link)->lwpid == lwpid && (*link)->page_base == page_base) {
+            struct sw_wp_retired_segv *r = *link;
+            *link = r->next;
+            free(r);
+            return 1;
+        }
+        link = &(*link)->next;
+    }
+    return 0;
+}
+
+static void sw_wp_decode_access(int pid, uint64_t rip,
+                                uint64_t *out_size, int *out_read, int *out_write) {
+    uint64_t max_bytes = 0;
+    int is_read = 0, is_write = 0;
+    uint8_t code[15];
+    if (proc_read_mem_status((uint32_t)pid, rip, sizeof(code), code) == 0) {
+        ZydisDecoder dec;
+        ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code, sizeof(code), &insn, ops))) {
+            for (ZyanU8 i = 0; i < insn.operand_count; i++) {
+                const ZydisDecodedOperand *op = &ops[i];
+                if (op->type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                if (op->mem.type == ZYDIS_MEMOP_TYPE_AGEN) continue;
+                uint64_t sz = (uint64_t)((op->size + 7u) / 8u);
+                if (sz > max_bytes) max_bytes = sz;
+                if (op->actions & ZYDIS_OPERAND_ACTION_MASK_READ)  is_read  = 1;
+                if (op->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) is_write = 1;
+            }
+        }
+    }
+    if (max_bytes == 0) max_bytes = 8;
+    if (!is_read && !is_write) { is_read = 1; is_write = 1; }
+    *out_size  = max_bytes;
+    *out_read  = is_read;
+    *out_write = is_write;
+}
+
+static uint64_t sw_wp_match_slots(uint64_t page_base, uint64_t fault_addr,
+                                  uint64_t access_size, int is_read, int is_write) {
+    uint64_t mask = 0;
+    uint64_t f_end = fault_addr + access_size;
+    if (f_end < fault_addr) f_end = ~0ULL;
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype == 0) continue;
+        if (g_sw_wp[i].page_base != page_base) continue;
+        if (g_sw_wp[i].breaktype == 1 && !is_write) continue;
+        if (g_sw_wp[i].breaktype == 3 && !is_read && !is_write) continue;
+        uint64_t w_start = g_sw_wp[i].address;
+        uint64_t w_end   = w_start + g_sw_wp[i].width;
+        if (fault_addr < w_end && w_start < f_end)
+            mask |= (1ULL << i);
+    }
+    return mask;
+}
+
+static int sw_wp_page_desired_prot(uint64_t page_base, int orig_prot) {
+    int has_write = 0, has_rw = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!g_sw_wp[i].enabled || g_sw_wp[i].breaktype == 0) continue;
+        if (g_sw_wp[i].page_base != page_base) continue;
+        if (g_sw_wp[i].breaktype == 3) has_rw = 1;
+        else if (g_sw_wp[i].breaktype == 1) has_write = 1;
+    }
+    if (has_rw)    return 0;
+    if (has_write) return orig_prot & ~2;
+    return -1;
+}
+
+static int sw_wp_lookup_vm_prot(int pid, uint64_t page_base, int *out_prot) {
+    void *maps = NULL;
+    int count = 0;
+    if (sys_proc_vm_map((uint32_t)pid, &maps, &count) != 0 || !maps || count <= 0) {
+        if (maps) free(maps);
+        return 1;
+    }
+    int found = 0, prot = 0;
+    struct proc_vm_map_entry *ents = (struct proc_vm_map_entry *)maps;
+    for (int i = 0; i < count; i++) {
+        if (page_base >= ents[i].start && page_base + SW_WP_PAGE_SIZE <= ents[i].end) {
+            prot  = (int)ents[i].prot;
+            found = 1;
+            break;
+        }
+    }
+    free(maps);
+    if (!found || prot == 0 || (prot & 4)) return 1;
+    *out_prot = prot;
+    return 0;
+}
+
+static int sw_wp_disarm_slot(int pid, int idx) {
+    struct sw_watchpoint *s = &g_sw_wp[idx];
+    if (!s->enabled) return 0;
+
+    if (s->breaktype == 0 && s->exec_armed) {
+        uint64_t bp_addr = s->address;
+        uint8_t  orig    = s->exec_saved_byte;
+        struct elev_state es;
+        int es_active = (elev_save_and_set(&es) == 0);
+        int stuck_lw[INT3_REWIND_MAX];
+        int stuck_n = 0;
+        int stuck = int3_scan_stuck(pid, &bp_addr, 1, stuck_lw, INT3_REWIND_MAX, &stuck_n);
+        int wr_rc = proc_write_mem((uint32_t)pid, bp_addr, 1, &orig);
+        if (stuck > 0) int3_resume_lwps(pid, stuck_lw, stuck_n);
+        if (es_active) elev_restore(&es);
+        if (wr_rc != 0) return 1;
+        if (g_recently_disabled_count < INT3_REWIND_MAX)
+            g_recently_disabled_bps[g_recently_disabled_count++] = bp_addr;
+        memset(s, 0, sizeof(*s));
+        return 0;
+    }
+
+    uint64_t old_page = s->page_base;
+    struct sw_watchpoint saved = *s;
+    memset(s, 0, sizeof(*s));
+
+    struct sw_wp_page *pg = sw_wp_find_page(old_page);
+    if (!pg) return 0;
+
+    int desired = sw_wp_page_desired_prot(old_page, pg->orig_prot);
+    int target_prot = (desired < 0) ? pg->orig_prot : desired;
+    if (pg->rw_pgu_mode) sw_wp_restore_all_pgu(pg);
+    if (pg->armed_prot != target_prot || pg->rw_pgu_mode) {
+        if (desired == 0 && pg->fast_4k_ok && (pg->orig_prot & 2)
+            && sw_wp_rearm_4k_pgu(pid, NULL, 0, pg) == 0) {
+            pg->armed_prot  = 0;
+            pg->rw_pgu_mode = 1;
+        } else if (sw_wp_target_mprotect(pid, NULL, 0, old_page, target_prot) != 0) {
+            *s = saved;
+            return 1;
+        } else {
+            pg->armed_prot  = target_prot;
+            pg->rw_pgu_mode = 0;
+            if (desired < 0) {
+                pg->active     = 0;
+                pg->fast_4k_ok = 0;
+                sw_wp_record_retired_segvs(pid, old_page);
+            } else {
+                sw_wp_refresh_fast_4k(pid, pg);
+                sw_wp_apply_4k_wronly_subpages(pg);
+            }
+        }
+    } else if (desired < 0) {
+        pg->active      = 0;
+        pg->fast_4k_ok  = 0;
+        pg->rw_pgu_mode = 0;
+    } else if (pg->armed_prot != 0) {
+        sw_wp_apply_4k_wronly_subpages(pg);
+    }
+    return 0;
+}
+
+static int sw_wp_set_handle(int fd, struct cmd_debug_watchpt_packet *wp) {
+    static const uint8_t widths[4] = {1, 2, 8, 4};
+    if (wp->index > 3) { net_send_int32(fd, CMD_INVALID_INDEX); return 1; }
+    int pid = (int)DBGCTX()->pid;
+    if (pid == 0) { net_send_int32(fd, CMD_ERROR); return 0; }
+    if (wp->enabled) {
+        if (wp->length > 3 || (wp->breaktype != 0 && wp->breaktype != 1 && wp->breaktype != 3)
+            || (wp->breaktype == 0 && wp->length != 0)
+            || wp->address == 0
+            || (wp->address & (widths[wp->length] - 1u)) != 0
+            || proc_xom_va_overlaps((uint32_t)pid, wp->address, widths[wp->length])) {
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
+    }
+
+    int we_stopped = 0;
+    errno = 0;
+    if (ptrace_elev(PT_GETNUMLWPS, pid, NULL, 0) == -1) {
+        if (errno != 16 /* EBUSY */) {
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
+        if (kill(pid, 17) != 0 || debug_wait4_bounded(pid, NULL) != 1) {
+            g_debug_phase = DEBUG_PHASE_BROKEN;
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
+        we_stopped = 1;
+    }
+
+    int failed = 0;
+    if (sw_wp_disarm_slot(pid, (int)wp->index) != 0) {
+        failed = 1;
+    } else if (wp->enabled) {
+        uint8_t width = widths[wp->length];
+        if (wp->breaktype == 0) {
+            int collision = sw_wp_owns_exec_addr(wp->address);
+            for (int i = 0; !collision && i < MAX_BREAKPOINTS; i++) {
+                char *other = (char *)curdbgctx + i * DBG_BP_SLOT_SIZE;
+                if (*(uint32_t *)(other + 0x08)
+                    && *(uint64_t *)(other + 0x10) == wp->address)
+                    collision = 1;
+            }
+            unsigned char orig = 0;
+            unsigned char int3 = 0xCC;
+            if (collision || proc_read_mem_status((uint32_t)pid, wp->address, 1, &orig) != 0) {
+                failed = 1;
+            } else if (proc_write_mem((uint32_t)pid, wp->address, 1, &int3) != 0) {
+                (void)proc_write_mem((uint32_t)pid, wp->address, 1, &orig);
+                failed = 1;
+            } else {
+                struct sw_watchpoint *s = &g_sw_wp[wp->index];
+                s->enabled         = 1;
+                s->breaktype       = 0;
+                s->length_code     = (uint8_t)wp->length;
+                s->width           = 1;
+                s->address         = wp->address;
+                s->exec_saved_byte = orig;
+                s->exec_armed      = 1;
+                s->page_base       = 0;
+            }
+        } else {
+            uint64_t page_base = wp->address & SW_WP_PAGE_MASK;
+            if (proc_xom_va_overlaps((uint32_t)pid, page_base, SW_WP_PAGE_SIZE)) {
+                failed = 1;
+            } else {
+                struct sw_wp_page *pg = sw_wp_find_page(page_base);
+                int newly_alloc = 0;
+                if (!pg) {
+                    int orig_prot = 0;
+                    if (sw_wp_lookup_vm_prot(pid, page_base, &orig_prot) != 0) {
+                        failed = 1;
+                    } else if (wp->breaktype == 1 && !(orig_prot & 2)) {
+                        failed = 1;
+                    } else {
+                        pg = sw_wp_alloc_page(page_base, orig_prot);
+                        if (!pg) failed = 1;
+                        else newly_alloc = 1;
+                    }
+                } else if (wp->breaktype == 1 && !(pg->orig_prot & 2)) {
+                    failed = 1;
+                }
+                if (!failed && pg) {
+                    struct sw_watchpoint *s = &g_sw_wp[wp->index];
+                    s->enabled     = 1;
+                    s->breaktype   = (uint8_t)wp->breaktype;
+                    s->length_code = (uint8_t)wp->length;
+                    s->width       = width;
+                    s->address     = wp->address;
+                    s->page_base   = page_base;
+                    int desired = sw_wp_page_desired_prot(page_base, pg->orig_prot);
+                    if (newly_alloc)
+                        pg->cow_safe_mask = sw_wp_capture_cow_safe_mask(pid, page_base);
+                    if (desired == 0) {
+                        int pgu_ok = 0;
+                        if (pg->orig_prot & 2) {
+                            if (!pg->fast_4k_ok) {
+                                if (sw_wp_target_mprotect(pid, NULL, 0, page_base,
+                                                          pg->orig_prot & ~2) == 0) {
+                                    pg->armed_prot = pg->orig_prot & ~2;
+                                    sw_wp_refresh_fast_4k(pid, pg);
+                                }
+                            }
+                            if (pg->fast_4k_ok
+                                && sw_wp_rearm_4k_pgu(pid, NULL, 0, pg) == 0) {
+                                pg->armed_prot  = 0;
+                                pg->rw_pgu_mode = 1;
+                                pgu_ok = 1;
+#if PS5DEBUG_WRITE_DIAGNOSTICS
+                                klog_printf("[sw_wp] armed 4K PG_U=0 RDWR on page=0x%llx (cow=0x%x)\n",
+                                            (unsigned long long)page_base, pg->cow_safe_mask);
+#endif
+                            }
+                        }
+                        if (!pgu_ok) {
+                            pg->rw_pgu_mode = 0;
+                            if (pg->armed_prot != 0
+                                && sw_wp_target_mprotect(pid, NULL, 0, page_base, 0) != 0) {
+                                memset(s, 0, sizeof(*s));
+                                if (newly_alloc) pg->active = 0;
+                                failed = 1;
+                            } else {
+                                pg->armed_prot = 0;
+                                pg->fast_4k_ok = 0;
+                            }
+                        }
+                    } else if (pg->armed_prot != desired) {
+                        if (pg->rw_pgu_mode) sw_wp_restore_all_pgu(pg);
+                        pg->rw_pgu_mode = 0;
+                        if (sw_wp_target_mprotect(pid, NULL, 0, page_base, desired) != 0) {
+                            memset(s, 0, sizeof(*s));
+                            if (newly_alloc) pg->active = 0;
+                            failed = 1;
+                        } else {
+                            pg->armed_prot = desired;
+                            sw_wp_refresh_fast_4k(pid, pg);
+                            sw_wp_apply_4k_wronly_subpages(pg);
+                        }
+                    } else if (pg->armed_prot != 0) {
+                        if (sw_wp_target_mprotect(pid, NULL, 0, page_base, desired) == 0) {
+                            sw_wp_refresh_fast_4k(pid, pg);
+                            sw_wp_apply_4k_wronly_subpages(pg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sw_wp_update_shadow_dbreg();
+    if (we_stopped) {
+        resume_app_via_self_id(pid);
+        if (ptrace_elev(PT_CONTINUE, pid, (void *)1, 0) != 0) failed = 1;
+    }
+    net_send_int32(fd, failed ? CMD_ERROR : CMD_SUCCESS);
+    return 0;
+}
+
+static int sw_wp_step_one_fast(int pid, struct sw_wp_hold_set *hs, uint32_t owner) {
+    if (sw_wp_is_client_suspended(owner)) return 0;
+
+    int failed = 0;
+    int step_armed = 0;
+    {
+        struct elev_state es;
+        if (elev_save_and_set(&es) != 0) {
+            failed = 1;
+        } else {
+            uint32_t ack = hs->ack_lwp;
+            if (!ack || ack == owner) {
+                failed = ptrace_raw(PT_STEP, (int)owner, (void *)1, 0) != 0;
+            } else if (ptrace_raw(PT_SETSTEP, (int)owner, NULL, 0) != 0) {
+                failed = 1;
+            } else if (ptrace_raw(PT_CONTINUE, (int)ack, (void *)1, 0) != 0) {
+                failed = 1;
+            }
+            if (!failed) {
+                step_armed  = 1;
+                hs->ack_lwp = 0;
+            }
+            elev_restore(&es);
+        }
+    }
+
+    unsigned int polls_left = failed ? 0 : 64u;
+    struct timeval started, now;
+    gettimeofday(&started, NULL);
+
+    while (!failed) {
+        gettimeofday(&now, NULL);
+        int64_t elapsed = ((int64_t)now.tv_sec - started.tv_sec) * 1000000
+                        + (int64_t)now.tv_usec - started.tv_usec;
+        if (elapsed >= 200000 || elapsed < 0) { failed = 1; break; }
+        int status = 0;
+        int wr = wait4(pid, &status, WNOHANG, NULL);
+        if (wr < 0) { failed = 1; break; }
+        if (!wr) {
+            if (polls_left) polls_left--;
+            else if (elapsed < 2000) scePthreadYield();
+            else sceKernelUsleep(50);
+            continue;
+        }
+        if (((status >> 8) & 0xFF) == SIGKILL || WIFEXITED(status) || WIFSIGNALED(status)) {
+            failed = 1;
+            break;
+        }
+        uint8_t li[160] = {0};
+        uint32_t hit_lwp = 0;
+        {
+            struct elev_state es;
+            if (elev_save_and_set(&es) != 0) {
+                failed = 1;
+            } else {
+                if (ptrace_raw(PT_LWPINFO, pid, li, sizeof(li)) != 0
+                    || !(hit_lwp = *(uint32_t *)li)) {
+                    failed = 1;
+                } else if (hit_lwp == owner && step_armed) {
+                    if (ptrace_raw(PT_CLEARSTEP, (int)owner, NULL, 0) == 0 || errno == ESRCH)
+                        step_armed = 0;
+                    else
+                        failed = 1;
+                }
+                elev_restore(&es);
+            }
+        }
+        if (failed) break;
+        hs->ack_lwp = hit_lwp;
+        if (hit_lwp == owner) break;
+
+        if (sw_wp_hold_add(hs, hit_lwp) != 0
+            || ptrace_elev(PT_CONTINUE, (int)hit_lwp, (void *)1, 0) != 0) {
+            failed = 1;
+            break;
+        }
+        hs->ack_lwp = 0;
+    }
+
+    if (step_armed) {
+        (void)ptrace_elev(PT_CLEARSTEP, (int)owner, NULL, 0);
+    }
+    return failed;
+}
+
+static int sw_wp_handle_segv_fast(int pid, uint32_t owner, uint64_t fault_addr,
+                                  const uint8_t *orig_lwpi) {
+    uint64_t page_base = fault_addr & SW_WP_PAGE_MASK;
+    struct sw_wp_page *pg = sw_wp_find_page(page_base);
+    if (!pg) return 1;
+
+    uint64_t matched_mask = 0;
+    if (sw_wp_near_any_slot(page_base, fault_addr)) {
+        struct reg regs;
+        memset(&regs, 0, sizeof(regs));
+        if (ptrace_elev(PT_GETREGS, (int)owner, &regs, 0) == 0) {
+            uint64_t access_size = 8;
+            int is_read = 1, is_write = 1;
+            sw_wp_decode_access(pid, (uint64_t)regs.r_rip,
+                                &access_size, &is_read, &is_write);
+            matched_mask = sw_wp_match_slots(page_base, fault_addr,
+                                             access_size, is_read, is_write);
+        }
+    }
+
+    struct sw_wp_hold_set hs;
+    sw_wp_hold_init(&hs);
+    hs.ack_lwp = owner;
+
+    uint64_t t0 = sw_wp_now_us();
+    int failed = sw_wp_hold_siblings(pid, &hs, owner);
+    uint64_t t1 = sw_wp_now_us();
+
+    if (!failed) {
+        if (sw_wp_fast_unprotect(pg, fault_addr) != 0) {
+            failed = sw_wp_target_mprotect(pid, &hs, owner, page_base, pg->orig_prot);
+        }
+    }
+    uint64_t t2 = sw_wp_now_us();
+
+    if (!failed) {
+        failed = sw_wp_step_one_fast(pid, &hs, owner);
+    }
+    uint64_t t3 = sw_wp_now_us();
+
+    if (!failed) {
+        if (pg->rw_pgu_mode) {
+            if (sw_wp_rearm_4k_pgu(pid, &hs, owner, pg) != 0) {
+                pg->rw_pgu_mode = 0;
+                pg->fast_4k_ok  = 0;
+                if (sw_wp_target_mprotect(pid, &hs, owner, page_base, pg->armed_prot) != 0)
+                    failed = 1;
+            }
+        } else if (sw_wp_target_mprotect(pid, &hs, owner, page_base, pg->armed_prot) != 0) {
+            failed = 1;
+        } else if (pg->armed_prot != 0) {
+            sw_wp_apply_4k_wronly_subpages(pg);
+        }
+    }
+    uint64_t t4 = sw_wp_now_us();
+
+    if (failed) {
+        (void)sw_wp_release_siblings(&hs, 0);
+        g_debug_phase = DEBUG_PHASE_BROKEN;
+        return 1;
+    }
+
+    if (matched_mask == 0) {
+        uint32_t cont_lwp = hs.ack_lwp ? hs.ack_lwp : owner;
+        int rc = sw_wp_release_siblings(&hs, cont_lwp);
+        g_debug_phase = rc ? DEBUG_PHASE_BROKEN : DEBUG_PHASE_RUNNING;
+        sw_wp_perf_account(0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, sw_wp_now_us() - t4);
+        return rc != 0;
+    }
+
+    /* True data watchpoint hit: release sibling holds while target remains
+       stopped, build the 1184-byte wire packet with T_TRCTRAP (10) and shadow
+       DR0-DR3/DR6/DR7, and deliver to the client. */
+    if (sw_wp_release_siblings(&hs, 0) != 0) {
+        g_debug_phase = DEBUG_PHASE_BROKEN;
+        return 1;
+    }
+
+    char pkt[1184];
+    memset(pkt, 0, sizeof(pkt));
+    *(uint32_t *)(pkt + 0x000) = owner;
+    *(uint32_t *)(pkt + 0x004) = (uint32_t)((SIGTRAP << 8) | 0x7F);
+    if (orig_lwpi) memcpy(pkt + 0x008, orig_lwpi + 0x80, 24);
+
+    uint8_t regs_buf[REG_BLOB_SIZE];
+    uint8_t fpu_buf[FPREG_BLOB_SIZE];
+    uint8_t dummy_dbreg[DBREG_BLOB_SIZE];
+    memset(regs_buf, 0, sizeof(regs_buf));
+    memset(fpu_buf,  0, sizeof(fpu_buf));
+
+    bool got_regs = false, got_fpu = false;
+    if (fw_uses_kernel_dbreg_path()
+        && kern_get_lwp_full_state(pid, (int)owner, regs_buf, dummy_dbreg, fpu_buf) == 0) {
+        got_regs = true;
+        got_fpu  = true;
+    }
+    if (!got_regs) {
+        if (ptrace_elev(PT_GETREGS, (int)owner, regs_buf, 0) != 0) {
+            resume_app_via_self_id(pid);
+            g_debug_phase = DEBUG_PHASE_BROKEN;
+            return 1;
+        }
+    }
+    if (!got_fpu) {
+        if (ptrace_elev(PT_GETFPREGS, (int)owner, fpu_buf, 0) != 0) {
+            resume_app_via_self_id(pid);
+            g_debug_phase = DEBUG_PHASE_BROKEN;
+            return 1;
+        }
+    }
+
+    memcpy(pkt + 0x030, regs_buf, REG_BLOB_SIZE);
+    memcpy(pkt + 0x0E0, fpu_buf,  FPREG_BLOB_SIZE);
+    ((struct reg *)(pkt + 0x030))->r_trapno = 10; /* T_TRCTRAP */
+    sw_wp_fill_shadow_dbreg((struct dbreg *)(pkt + 0x420), matched_mask);
+
+    g_debug_phase = DEBUG_PHASE_EVENT_STOPPED;
+    if (net_send_all(DBGCTX()->dbgfd, pkt, 1184) < 0) {
+        g_debug_phase = DEBUG_PHASE_BROKEN;
+        return 1;
+    }
+    resume_app_via_self_id(pid);
+    sw_wp_perf_account(1, t1 - t0, t2 - t1, t3 - t2, t4 - t3, sw_wp_now_us() - t4);
+    return 2;
+}
+
+static void sw_wp_teardown_pages(int pid) {
+    if (!fw_hwdbg_unsupported()) return;
+    for (int i = 0; i < 4; i++) {
+        if (g_sw_pg[i].active && (g_sw_pg[i].armed_prot != g_sw_pg[i].orig_prot
+                                  || g_sw_pg[i].rw_pgu_mode)) {
+            if (g_sw_pg[i].rw_pgu_mode) sw_wp_restore_all_pgu(&g_sw_pg[i]);
+            (void)sw_wp_target_mprotect(pid, NULL, 0,
+                                        g_sw_pg[i].page_base, g_sw_pg[i].orig_prot);
+            g_sw_pg[i].armed_prot  = g_sw_pg[i].orig_prot;
+            g_sw_pg[i].rw_pgu_mode = 0;
+            g_sw_pg[i].fast_4k_ok  = 0;
+            g_sw_pg[i].active      = 0;
+        }
+    }
+}
+
 static void debug_clear_watchpoint_shadow(void *svc) {
     if (!svc) return;
 
     memset((char *)svc + 0x2D8, 0, DBREG_BLOB_SIZE);
+    sw_wp_reset_state();
 }
 
 void debug_full_teardown(void *svc) {
@@ -465,19 +1833,27 @@ void debug_full_teardown(void *svc) {
             }
         }
     }
+    if (fw_hwdbg_unsupported()) {
+        for (int i = 0; i < 4; i++) {
+            if (g_sw_wp[i].enabled && g_sw_wp[i].exec_armed && g_sw_wp[i].address) {
+                proc_write_mem((uint32_t)pid, g_sw_wp[i].address, 1,
+                               &g_sw_wp[i].exec_saved_byte);
+                if (teardown_n_bps < INT3_REWIND_MAX) {
+                    teardown_bp_addrs[teardown_n_bps++] = g_sw_wp[i].address;
+                }
+                g_sw_wp[i].exec_armed = 0;
+            }
+        }
+    }
 
     int3_iterative_sweep(pid, teardown_bp_addrs, teardown_n_bps);
 
-    /* Clear every LWP of a live target. A PT_GETDBREGS probe reads one thread
-       at most and fails with EBUSY while the target runs. */
+    /* Stop a running target before clearing registers/pages and calling
+       PT_DETACH: FreeBSD ptrace returns EBUSY if PT_DETACH runs while the
+       target is still executing. */
     char dr_buf[0x100];
     int *lwpids = NULL;
     int  count  = 0;
-    int  we_stopped = 0;
-
-    if (fw_hwdbg_unsupported()) {
-        goto free_and_detach;
-    }
 
     int rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
     if (rc == -1) {
@@ -488,30 +1864,27 @@ void debug_full_teardown(void *svc) {
             || debug_wait4_bounded(pid, NULL) != 1) {
             goto free_and_detach;
         }
-        we_stopped = 1;
-        rc    = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
+        rc = (int)ptrace_raw(PT_GETNUMLWPS, pid, NULL, 0);
         if (rc <= 0) {
             goto free_and_detach;
         }
-        count = rc;
-        lwpids = (int *)net_alloc_buffer((unsigned long)(count * 4));
-        if (!lwpids) {
-            goto free_and_detach;
+    }
+
+    if (fw_hwdbg_unsupported()) {
+        if (sw_wp_has_active_pages()) {
+            sw_wp_teardown_pages(pid);
         }
-        count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
-        if (count == -1) {
-            goto free_and_detach;
-        }
-    } else {
-        count = rc;
-        lwpids = (int *)net_alloc_buffer((unsigned long)(count * 4));
-        if (!lwpids) {
-            goto free_and_detach;
-        }
-        count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
-        if (count == -1) {
-            goto free_and_detach;
-        }
+        goto free_and_detach;
+    }
+
+    count = rc;
+    lwpids = (int *)net_alloc_buffer((unsigned long)(count * 4));
+    if (!lwpids) {
+        goto free_and_detach;
+    }
+    count = (int)ptrace_raw(PT_GETLWPLIST, pid, lwpids, count);
+    if (count == -1) {
+        goto free_and_detach;
     }
 
     if (count == 0) {
@@ -533,9 +1906,7 @@ void debug_full_teardown(void *svc) {
 
 free_and_detach:
     if (lwpids) free(lwpids);
-    if (we_stopped) {
-        resume_app_unelev(&es, pid);
-    }
+    resume_app_unelev(&es, pid);
     ptrace_raw(PT_DETACH, pid, NULL, 0);
 
 close_socket_and_unlock:
@@ -696,6 +2067,7 @@ int debug_attach_handle(int fd, struct cmd_packet *packet) {
 
     /* From this point on free_client must run the full remote teardown on any
        error. Claim the lifecycle only after PT_ATTACH has actually succeeded. */
+    sw_wp_reset_state();
     g_debug_attached = 1;
     *(uint32_t *)((char *)curdbgcli + 8) = 1;
 
@@ -790,6 +2162,10 @@ int debug_set_breakpoint_handle(int fd, struct cmd_packet *packet) {
                 return 0;
             }
         }
+        if (sw_wp_owns_exec_addr(bp->address)) {
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
 
         *(uint32_t *)(bp_entry + 0x08) = 1;
         *(uint64_t *)(bp_entry + 0x10) = bp->address;
@@ -840,7 +2216,7 @@ int debug_set_watchpoint_handle(int fd, struct cmd_packet *packet) {
     struct cmd_debug_watchpt_packet *wp =
         (struct cmd_debug_watchpt_packet *)packet->data;
     if (!wp) { net_send_int32(fd, CMD_DATA_NULL); return 1; }
-    if (fw_hwdbg_unsupported()) { net_send_int32(fd, CMD_ERROR); return 0; }
+    if (fw_hwdbg_unsupported()) return sw_wp_set_handle(fd, wp);
     if (wp->index > 3) { net_send_int32(fd, CMD_INVALID_INDEX); return 1; }
 
     struct elev_state es;
@@ -988,6 +2364,7 @@ int debug_suspend_thread_handle(int fd, struct cmd_packet *packet) {
         net_send_int32(fd, CMD_ERROR);
         return 0;
     }
+    sw_wp_mark_client_suspended(*(uint32_t *)data, 1);
     net_send_int32(fd, CMD_SUCCESS);
     return 0;
 }
@@ -1001,6 +2378,7 @@ int debug_resume_thread_handle(int fd, struct cmd_packet *packet) {
         net_send_int32(fd, CMD_ERROR);
         return 0;
     }
+    sw_wp_mark_client_suspended(*(uint32_t *)data, 0);
     net_send_int32(fd, CMD_SUCCESS);
     return 0;
 }
@@ -1105,6 +2483,14 @@ int debug_getdbregs_handle(int fd, struct cmd_packet *packet) {
 
     struct cmd_debug_lwp_packet *gp = (struct cmd_debug_lwp_packet *)packet->data;
     if (!gp) { net_send_int32(fd, CMD_DATA_NULL); return 1; }
+
+    if (fw_hwdbg_unsupported()) {
+        struct dbreg shadow;
+        sw_wp_fill_shadow_dbreg(&shadow, 0);
+        net_send_int32(fd, CMD_SUCCESS);
+        net_send_all(fd, &shadow, DBREG_BLOB_SIZE);
+        return 0;
+    }
 
     /* PT_GETNUMLWPS succeeds on a stopped target and fails with EBUSY while
        it runs, as in debug_set_watchpoint_handle. is_process_stopped() saw
@@ -1386,54 +2772,46 @@ static void debug_handle_breakpoint_resume(void) {
 
 static uint32_t g_last_alive_check = 0;
 
-int dispatch_debug_events(void) {
+static int dispatch_one_debug_event(int debug_pid, int status) {
     #define DDE_RETURN(v) return (v)
-
-    debug_handle_breakpoint_resume();
-
-    struct { uint64_t tv_sec; uint64_t tv_usec; } now = {0,0};
-
-    gettimeofday((struct timeval *)&now, NULL);
-    if (((uint32_t)now.tv_sec - g_last_alive_check) > 4) {
-        if (!kern_thread_step_walker((int)DBGCTX()->pid)) {
-            g_debug_phase = DEBUG_PHASE_BROKEN;
-            DDE_RETURN(1);
-        }
-        g_last_alive_check = (uint32_t)now.tv_sec;
-    }
-
-    int debug_pid = (int)DBGCTX()->pid;
-    int status = 0;
-    int wait_rc;
-    if (g_debug_pending_wait_valid
-        && g_debug_pending_wait_pid == (uint32_t)debug_pid) {
-        status = g_debug_pending_wait_status;
-        g_debug_pending_wait_valid = 0;
-        g_debug_pending_wait_pid = 0;
-        g_debug_pending_wait_status = 0;
-        wait_rc = debug_pid;
-    } else {
-        wait_rc = wait4(debug_pid, &status, 1 , NULL);
-    }
-    if (wait_rc == 0) DDE_RETURN(0);
-    if (wait_rc < 0) {
-        g_debug_phase = DEBUG_PHASE_BROKEN;
-        DDE_RETURN(1);
-    }
 
     g_debug_phase = DEBUG_PHASE_PROCESSING_EVENT;
 
     uint8_t sig = (uint8_t)((status >> 8) & 0xFF);
     if (sig == 17) {
         g_debug_phase = DEBUG_PHASE_EVENT_STOPPED;
-        DDE_RETURN(0);
+        DDE_RETURN(2);
     }
 
     if (sig == 9) {
         int dead_pid = debug_pid;
         debug_full_teardown(curdbgctx);
         ptrace_raw(PT_CONTINUE, dead_pid, (void *)1, 9);
-        DDE_RETURN(0);
+        DDE_RETURN(2);
+    }
+
+    /* Fast path on FW 14.00+: inspect SIGSEGV via PT_LWPINFO before paying for
+       a full savefpu/dbreg capture when a page-guard watchpoint is active. */
+    if (fw_hwdbg_unsupported() && sig == SIGSEGV
+        && (sw_wp_has_active_pages() || g_sw_retired_segv)) {
+        uint8_t segv_li[160] = {0};
+        if (ptrace_elev(PT_LWPINFO, debug_pid, segv_li, sizeof(segv_li)) == 0
+            && *(uint32_t *)segv_li) {
+            uint32_t segv_lwp = *(uint32_t *)segv_li;
+            if ((*(uint32_t *)(segv_li + 8) & 0x20)
+                && *(int32_t *)(segv_li + 0x30) == SIGSEGV
+                && *(int32_t *)(segv_li + 0x38) == 2 /* SEGV_ACCERR */) {
+                uint64_t fault_addr = *(uint64_t *)(segv_li + 0x48);
+                if (sw_wp_consume_retired_segv_raw(segv_lwp, fault_addr)) {
+                    int rc = ptrace_elev(PT_CONTINUE, (int)segv_lwp, (void *)1, 0);
+                    g_debug_phase = (rc == 0) ? DEBUG_PHASE_RUNNING : DEBUG_PHASE_BROKEN;
+                    DDE_RETURN(rc != 0 ? 1 : 0);
+                }
+                if (sw_wp_find_page(fault_addr & SW_WP_PAGE_MASK)) {
+                    DDE_RETURN(sw_wp_handle_segv_fast(debug_pid, segv_lwp, fault_addr, segv_li));
+                }
+            }
+        }
     }
 
     uint8_t lwpi[160];
@@ -1551,6 +2929,11 @@ int dispatch_debug_events(void) {
         }
     }
 
+    int matched_sw_exec = -1;
+    if (matched_bp_v34 == NULL && fw_hwdbg_unsupported()) {
+        matched_sw_exec = sw_wp_find_exec_slot(rip_minus_1);
+    }
+
     int matched_wp = -1;
     uint64_t *pkt_dr = (uint64_t *)(pkt + 0x420);
     /* Internal DBREG writes clear live DR6; retain this event's cause for the client. */
@@ -1560,7 +2943,7 @@ int dispatch_debug_events(void) {
         if (pkt_dr[i] != 0 && pkt_dr[i] == pkt_rip) { matched_wp = i; break; }
     }
 
-    if (matched_bp_v34 != NULL &&
+    if ((matched_bp_v34 != NULL || matched_sw_exec >= 0) &&
         *(int32_t *)(lwpi + 0x38) == 2 ) {
 
         long rc = ptrace_raw(PT_CONTINUE, (int)DBGCTX()->pid, (void *)1, 0);
@@ -1688,10 +3071,20 @@ int dispatch_debug_events(void) {
         }
     }
 
-    if (matched_bp_v34 != NULL) {
-        uint64_t bp_addr        = *(uint64_t *)(matched_bp_v34 + 8);
-        char    *saved_byte_ptr =  matched_bp_v34 + 16;
+    if (matched_bp_v34 != NULL || matched_sw_exec >= 0) {
+        uint64_t bp_addr        = matched_bp_v34
+                                ? *(uint64_t *)(matched_bp_v34 + 8)
+                                : g_sw_wp[matched_sw_exec].address;
+        char    *saved_byte_ptr = matched_bp_v34
+                                ? (matched_bp_v34 + 16)
+                                : (char *)&g_sw_wp[matched_sw_exec].exec_saved_byte;
         uint8_t  int3           = 0xCC;
+
+        if (matched_sw_exec >= 0) {
+            sw_wp_fill_shadow_dbreg((struct dbreg *)(pkt + 0x420), (1ULL << matched_sw_exec));
+            event_dr6 = (1ULL << matched_sw_exec);
+            ((struct reg *)(pkt + 0x030))->r_trapno = 10; /* T_TRCTRAP */
+        }
 
         uint64_t saved_authid_1 = 0;
         int authid_bumped_1 = (authid_bump_safe(&saved_authid_1) == 0);
@@ -1834,9 +3227,69 @@ int dispatch_debug_events(void) {
         DDE_RETURN(1);
     }
     resume_app_via_self_id((int)DBGCTX()->pid);
-    DDE_RETURN(0);
+    DDE_RETURN(2);
 
     #undef DDE_RETURN
+}
+
+int dispatch_debug_events(void) {
+    debug_handle_breakpoint_resume();
+
+    struct { uint64_t tv_sec; uint64_t tv_usec; } now = {0,0};
+
+    gettimeofday((struct timeval *)&now, NULL);
+    if (((uint32_t)now.tv_sec - g_last_alive_check) > 4) {
+        if (!kern_thread_step_walker((int)DBGCTX()->pid)) {
+            g_debug_phase = DEBUG_PHASE_BROKEN;
+            return 1;
+        }
+        g_last_alive_check = (uint32_t)now.tv_sec;
+    }
+
+    int debug_pid = (int)DBGCTX()->pid;
+    int status = 0;
+    int wait_rc;
+    if (g_debug_pending_wait_valid
+        && g_debug_pending_wait_pid == (uint32_t)debug_pid) {
+        status = g_debug_pending_wait_status;
+        g_debug_pending_wait_valid = 0;
+        g_debug_pending_wait_pid = 0;
+        g_debug_pending_wait_status = 0;
+        wait_rc = debug_pid;
+    } else {
+        wait_rc = wait4(debug_pid, &status, 1 , NULL);
+    }
+    if (wait_rc == 0) return 0;
+    if (wait_rc < 0) {
+        g_debug_phase = DEBUG_PHASE_BROKEN;
+        return 1;
+    }
+
+    int taken = dispatch_one_debug_event(debug_pid, status);
+    if (taken == 0 && fw_hwdbg_unsupported() && sw_wp_has_active_pages()) {
+        /* Micro-batch drain consecutive suppressed page-guard faults within a
+           4 ms budget so main.c never sleeps 250 us between faults while still
+           yielding quickly for incoming TCP commands (Disable WP / Detach). */
+        g_debug_fast_poll = 1;
+        struct timeval drain_start, drain_now;
+        gettimeofday(&drain_start, NULL);
+        for (int burst = 0; burst < 31 && g_debug_phase == DEBUG_PHASE_RUNNING; burst++) {
+            gettimeofday(&drain_now, NULL);
+            int64_t elapsed = ((int64_t)drain_now.tv_sec - drain_start.tv_sec) * 1000000
+                            + (int64_t)drain_now.tv_usec - drain_start.tv_usec;
+            if (elapsed >= 4000 || elapsed < 0) break;
+            status = 0;
+            wait_rc = wait4(debug_pid, &status, 1, NULL);
+            if (wait_rc == 0) break;
+            if (wait_rc < 0) {
+                g_debug_phase = DEBUG_PHASE_BROKEN;
+                return 1;
+            }
+            taken = dispatch_one_debug_event(debug_pid, status);
+            if (taken != 0) break;
+        }
+    }
+    return taken == 1 ? 1 : 0;
 }
 
 int debug_handle(int fd, struct cmd_packet *packet) {

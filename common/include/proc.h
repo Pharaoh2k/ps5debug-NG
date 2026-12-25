@@ -153,6 +153,7 @@ int  proc_fw_has_xom_sigtramp(void);
 void proc_xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end);
 int  proc_xom_phys_overlaps(uint64_t phys, uint64_t len);
 int  proc_xom_va_overlaps(uint32_t pid, uint64_t va, uint64_t len);
+void sw_wp_unmask_exec_bytes(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
 
 int proc_read_mem_status(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
 void proc_read_mem(uint32_t pid, uint64_t addr, uint64_t len, void *buf);

@@ -35,7 +35,7 @@ aborts cleanly.
 | 11.xx  | 11.00, 11.20, 11.40, 11.60                      | Fully Verified                            |
 | 12.xx  | 12.00, 12.02, 12.20, 12.40, 12.60, 12.70        | Fully Verified                            |
 | 13.xx  | 13.00, 13.20, 13.40, 13.42, 13.60               | Fully Verified                            |
-| 14.xx  | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40, 14.42 | Testing required (SW BPs only; HW BPs/WPs disabled) |
+| 14.xx  | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40, 14.42 | Verified on 14.40 (SW BPs + SW/page-guard WPs) |
 
 The point releases above are the exact FW magic values recognised by the switch
 in [installer/source/main.c](installer/source/main.c); that file is the source
