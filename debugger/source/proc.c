@@ -147,6 +147,7 @@ static uint64_t disasm_iterate(uint32_t pid, uint64_t start, uint64_t length,
         uint64_t remaining = length - off;
         uint32_t read_len  = remaining > DISASM_READ_CHUNK ? DISASM_READ_CHUNK : (uint32_t)remaining;
 
+        if (proc_xom_va_overlaps(pid, start + off, (uint64_t)read_len)) break;
         (void)sys_proc_rw_w0((uint64_t)pid, start + off, (uint64_t)read_len, chunk, 0);
 
         uint32_t pos = 0;
@@ -421,9 +422,11 @@ int proc_list_handle(int fd, struct cmd_packet *packet) {
     return 0;
 }
 
-static int proc_read_mem_status(uint32_t pid, uint64_t addr,
-                                uint64_t len, void *buf) {
+int proc_read_mem_status(uint32_t pid, uint64_t addr,
+                         uint64_t len, void *buf) {
     if ((int32_t)pid <= 0 || !buf || len == 0 || addr + len < addr)
+        return 1;
+    if (proc_xom_va_overlaps(pid, addr, len))
         return 1;
     if (proc_aux_range_contains(pid, addr, len) &&
         proc_ptwalk_read(pid, addr, len, buf) == 0)
@@ -473,6 +476,8 @@ static int proc_verify_mem_exact(uint32_t pid, uint64_t addr,
 static uint8_t proc_write_mem_status(uint32_t pid, uint64_t addr,
                                      uint64_t len, const void *buf) {
     if ((int32_t)pid <= 0 || !buf || len == 0 || addr + len < addr)
+        return PROC_WRITE_STATUS_INVALID;
+    if (proc_xom_va_overlaps(pid, addr, len))
         return PROC_WRITE_STATUS_INVALID;
 
     static uint32_t s_fw = 0;

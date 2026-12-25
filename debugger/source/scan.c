@@ -60,15 +60,23 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
             return 1;
         }
 
-        *(uint64_t *)(out_p + 0x20) = *(uint64_t *)(entry_buf + 0x20);
-        *(uint64_t *)(out_p + 0x28) = *(uint64_t *)(entry_buf + 0x28);
+        uint64_t map_start = *(uint64_t *)(entry_buf + 0x20);
+        uint64_t map_end   = *(uint64_t *)(entry_buf + 0x28);
+        *(uint64_t *)(out_p + 0x20) = map_start;
+        *(uint64_t *)(out_p + 0x28) = map_end;
         *(uint64_t *)(out_p + 0x30) = *(uint64_t *)(entry_buf + 0x58);
 
-        uint8_t prot_byte = entry_buf[0x64] & 0x0F;
-        if (prot_byte == 4) prot_byte = 5;
-        *(uint16_t *)(out_p + 0x38) = (uint16_t)prot_byte;
-
         memcpy(out_p, entry_buf + 0x142 + (uintptr_t)vmmap_name_adj, 0x20);
+
+        uint8_t prot_byte = entry_buf[0x64] & 0x0F;
+        int is_xom_sigtramp = proc_fw_has_xom_sigtramp()
+            && memcmp(out_p, "sigtramp_alias", 15) == 0;
+        if (is_xom_sigtramp) {
+            proc_xom_sigtramp_record(pid, map_start, map_end);
+        } else if (prot_byte == 4) {
+            prot_byte = 5;
+        }
+        *(uint16_t *)(out_p + 0x38) = (uint16_t)prot_byte;
 
         cur_entry = *(intptr_t *)(entry_buf + 8);
         out_p += sizeof(struct proc_vm_map_entry);

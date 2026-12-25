@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <ps5/kernel.h>
 #include <ps5/klog.h>
 
 #define PTW_PROC_VMSPACE_OFF  0x200ULL
@@ -33,6 +34,91 @@ static volatile uint64_t g_ptw_gt = 0x5E7C0DE5E7C0DE71ULL;
 static int      g_ptw_state    = 0;
 static uint64_t g_ptw_dmap     = 0;
 static uint64_t g_ptw_pmap_off = 0;
+
+/* FW 14.00+ maps a 16 KiB kernel-.text signal trampoline page into every
+ * process as "sigtramp_alias" (default VA 0x800000000, prot = VM_PROT_EXECUTE).
+ * Because kernel .text is HV-enforced XOM in AMD NPT, any data read of that
+ * physical page triggers an immediate silent SoC reset. Keep all guards gated
+ * strictly to FW >= 14.00 so FW 13.60 and below are untouched. */
+#define PTW_SIGTRAMP_DEFAULT_VA  0x800000000ULL
+#define PTW_SIGTRAMP_DEFAULT_LEN 0x4000ULL
+#define PTW_SIGTRAMP_CACHE_MAX   8
+
+static int      g_fw_xom_sigtramp         = -1;
+static int      g_xom_sigtramp_phys_valid = 0;
+static uint64_t g_xom_sigtramp_phys       = 0;
+static uint64_t g_xom_sigtramp_len        = PTW_SIGTRAMP_DEFAULT_LEN;
+
+static struct {
+    uint32_t pid;
+    uint64_t start;
+    uint64_t end;
+} g_xom_va_cache[PTW_SIGTRAMP_CACHE_MAX];
+static int g_xom_va_cache_next = 0;
+
+int proc_fw_has_xom_sigtramp(void) {
+    if (g_fw_xom_sigtramp < 0) {
+        uint32_t fw = kernel_get_fw_version();
+        g_fw_xom_sigtramp = ((fw & 0xffff0000u) >= 0x14000000u) ? 1 : 0;
+    }
+    return g_fw_xom_sigtramp;
+}
+
+static int ptw_ranges_overlap(uint64_t a_start, uint64_t a_len,
+                              uint64_t b_start, uint64_t b_len) {
+    if (a_len == 0 || b_len == 0) return 0;
+    uint64_t a_end = a_start + a_len;
+    uint64_t b_end = b_start + b_len;
+    if (a_end < a_start) a_end = ~0ULL;
+    if (b_end < b_start) b_end = ~0ULL;
+    return a_start < b_end && b_start < a_end;
+}
+
+int proc_xom_phys_overlaps(uint64_t phys, uint64_t len) {
+    if (!proc_fw_has_xom_sigtramp() || !g_xom_sigtramp_phys_valid || len == 0)
+        return 0;
+    return ptw_ranges_overlap(phys, len, g_xom_sigtramp_phys, g_xom_sigtramp_len);
+}
+
+int proc_xom_va_overlaps(uint32_t pid, uint64_t va, uint64_t len) {
+    if (!proc_fw_has_xom_sigtramp() || len == 0) return 0;
+    if (ptw_ranges_overlap(va, len, PTW_SIGTRAMP_DEFAULT_VA, PTW_SIGTRAMP_DEFAULT_LEN))
+        return 1;
+    for (int i = 0; i < PTW_SIGTRAMP_CACHE_MAX; i++) {
+        if (g_xom_va_cache[i].pid == pid && g_xom_va_cache[i].end > g_xom_va_cache[i].start) {
+            if (ptw_ranges_overlap(va, len, g_xom_va_cache[i].start,
+                                   g_xom_va_cache[i].end - g_xom_va_cache[i].start))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+void proc_xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end) {
+    if (!proc_fw_has_xom_sigtramp() || end <= start) return;
+    for (int i = 0; i < PTW_SIGTRAMP_CACHE_MAX; i++) {
+        if (g_xom_va_cache[i].pid == pid && g_xom_va_cache[i].start == start) {
+            g_xom_va_cache[i].end = end;
+            return;
+        }
+    }
+    int slot = g_xom_va_cache_next;
+    g_xom_va_cache_next = (g_xom_va_cache_next + 1) % PTW_SIGTRAMP_CACHE_MAX;
+    g_xom_va_cache[slot].pid   = pid;
+    g_xom_va_cache[slot].start = start;
+    g_xom_va_cache[slot].end   = end;
+    if (!g_xom_sigtramp_phys_valid && g_ptw_state == 1) {
+        uint64_t phys = 0, pgsz = 0, pte = 0;
+        int lvl = -1;
+        if (proc_ptwalk_probe(pid, start, &phys, &lvl, &pgsz, &pte) == 0) {
+            uint64_t len = end - start;
+            if (len < PTW_SIGTRAMP_DEFAULT_LEN) len = PTW_SIGTRAMP_DEFAULT_LEN;
+            g_xom_sigtramp_phys       = phys & ~0x3FFFULL;
+            g_xom_sigtramp_len        = len;
+            g_xom_sigtramp_phys_valid = 1;
+        }
+    }
+}
 
 static uint64_t ptw_vtophys(uint64_t dmap, uint64_t cr3, uint64_t va) {
     uint64_t table = cr3 & PTW_PHYS_MASK;
@@ -130,6 +216,22 @@ static int ptw_discover(void) {
                 g_ptw_dmap     = dmap;
                 g_ptw_pmap_off = found_off;
                 result = 1;
+                if (proc_fw_has_xom_sigtramp() && !g_xom_sigtramp_phys_valid) {
+                    uint64_t pair[2];
+                    if (kernel_copyout_fast((intptr_t)(vmspace + found_off),
+                                            pair, sizeof(pair)) == 0) {
+                        uint64_t e = 0;
+                        int lvl = -1;
+                        if (ptw_walk_leaf(dmap, pair[1], PTW_SIGTRAMP_DEFAULT_VA,
+                                          &e, &lvl) == 0 && lvl == 3) {
+                            g_xom_sigtramp_phys       = (e & PTW_PHYS_MASK) & ~0x3FFFULL;
+                            g_xom_sigtramp_len        = PTW_SIGTRAMP_DEFAULT_LEN;
+                            g_xom_sigtramp_phys_valid = 1;
+                            klog_printf("[ptw] fw14 sigtramp_alias xom guard phys=0x%llx\n",
+                                        (unsigned long long)g_xom_sigtramp_phys);
+                        }
+                    }
+                }
             }
         }
     }
@@ -219,7 +321,9 @@ static int ptw_enumerate(uint64_t cr3,
             if (!(e3 & PTW_PTE_PRESENT)) continue;
             uint64_t va3 = ((uint64_t)i << 39) | ((uint64_t)j << 30);
             if (e3 & PTW_PTE_PS) {
-                ptw_coal_emit(&c, va3, va3 + (1ULL << 30), e3);
+                uint64_t p3_phys = (e3 & PTW_PHYS_MASK) & ~((1ULL << 30) - 1);
+                if (!proc_xom_phys_overlaps(p3_phys, 1ULL << 30))
+                    ptw_coal_emit(&c, va3, va3 + (1ULL << 30), e3);
                 continue;
             }
             uint64_t p2 = e3 & PTW_PHYS_MASK;
@@ -231,7 +335,9 @@ static int ptw_enumerate(uint64_t cr3,
                 if (!(e2 & PTW_PTE_PRESENT)) continue;
                 uint64_t va2 = va3 | ((uint64_t)k << 21);
                 if (e2 & PTW_PTE_PS) {
-                    ptw_coal_emit(&c, va2, va2 + (1ULL << 21), e2);
+                    uint64_t p2_phys = (e2 & PTW_PHYS_MASK) & ~((1ULL << 21) - 1);
+                    if (!proc_xom_phys_overlaps(p2_phys, 1ULL << 21))
+                        ptw_coal_emit(&c, va2, va2 + (1ULL << 21), e2);
                     continue;
                 }
                 uint64_t p1 = e2 & PTW_PHYS_MASK;
@@ -241,6 +347,8 @@ static int ptw_enumerate(uint64_t cr3,
                 for (int m = 0; m < 512 && c.n < PTW_MAX_ENTRIES; m++) {
                     uint64_t e1  = pt[m];
                     if (!(e1 & PTW_PTE_PRESENT)) continue;
+                    uint64_t p0_phys = e1 & PTW_PHYS_MASK;
+                    if (proc_xom_phys_overlaps(p0_phys, 0x1000ULL)) continue;
                     uint64_t va1 = va2 | ((uint64_t)m << 12);
                     ptw_coal_emit(&c, va1, va1 + 0x1000, e1);
                 }
@@ -449,7 +557,8 @@ int proc_ptwalk_write(uint32_t pid, uint64_t va, uint64_t len, const void *src) 
         if (n > avail) n = avail;
 
         if (phys >= PTW_PHYS_BOUND || phys + n < phys
-            || phys + n > PTW_PHYS_BOUND)
+            || phys + n > PTW_PHYS_BOUND
+            || proc_xom_phys_overlaps(phys, n))
             return PROC_PTW_WRITE_RESOLVE_FAILED;
 
         int diagnostic = ps5debug_write_diagnostics_enabled();
@@ -522,7 +631,8 @@ int proc_ptwalk_read(uint32_t pid, uint64_t va, uint64_t len, void *dst) {
         uint64_t avail = page_size - off_in_page;
         if (n > avail) n = avail;
 
-        if (phys >= PTW_PHYS_BOUND || phys + n > PTW_PHYS_BOUND) return 1;
+        if (phys >= PTW_PHYS_BOUND || phys + n > PTW_PHYS_BOUND
+            || proc_xom_phys_overlaps(phys, n)) return 1;
         if (kernel_copyout_fast((intptr_t)(g_ptw_dmap + phys), out + done, n) != 0)
             return 1;
         done += n;

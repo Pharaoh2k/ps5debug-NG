@@ -124,6 +124,7 @@ const void *scan_alias_map(scan_alias_ctx *c, uint64_t tgt, uint64_t len,
                            uint64_t *out_mapped_len) {
     if (!c || len == 0) return NULL;
     if (c->map_active) scan_alias_release(c);
+    if (proc_xom_va_overlaps(c->pid, tgt, len)) return NULL;
 
     uint64_t tgt_pg = tgt & ~(SA_PAGE - 1);
     uint64_t off    = tgt & (SA_PAGE - 1);
@@ -177,6 +178,7 @@ const void *scan_alias_map(scan_alias_ctx *c, uint64_t tgt, uint64_t len,
             tphys = e & SA_PHYS_MASK;
         }
 
+        if (proc_xom_phys_overlaps(tphys, SA_PAGE)) return NULL;
         if (pt[k] & SA_PTE_PRESENT) return NULL;
         pt[k] = (tphys & SA_PHYS_MASK) | SA_PTE_ALIAS;
 
