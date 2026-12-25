@@ -226,11 +226,12 @@ iterative scan, so clients reuse one parser.
   (`0xFFFFAAAA`) so clients can find the PS5 on the LAN without hard-coding
   an IP.
 
-### Rest-mode support
+### Offline and rest-mode support
+- On-console clients can use `127.0.0.1:744`. The listener starts without
+  waiting for a LAN address. Remote clients still need a network connection.
 - The payload **survives suspend / resume** without needing to be reloaded.
-  A supervisory loop polls the network periodically: when the console drops
-  into rest mode the server exits cleanly, and as soon as the network comes
-  back the server restarts and a fresh "online" notification fires.
+  After a rest-mode shutdown or a failed startup, the server waits two
+  seconds before retrying. The loaded notification appears once TCP is listening.
 - Clients see a clean disconnect on port 744 when rest mode begins and can
   simply reconnect after wake.
 

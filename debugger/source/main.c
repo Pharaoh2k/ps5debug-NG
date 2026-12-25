@@ -227,22 +227,10 @@ static void *broadcast_thread(void *arg) {
 
 }
 
-static int start_server(void) {
-
-    turboscan_startup_cleanup();              /* reclaim any orphaned /data snapshot files */
-
-    {
-        ScePthread bcast_tid;
-        if (scePthreadCreate(&bcast_tid, NULL, broadcast_thread,
-                             NULL, "ps5debug_bcast") == 0) {
-            scePthreadDetach(bcast_tid);
-        }
-    }
-
+static const char *start_server(const char *loaded_msg) {
     int srv = sceNetSocket((const char *)0, 2 , 1 , 0);
     if (srv < 0) {
-        notify("ps5debug: sceNetSocket() failed");
-        return 1;
+        return "ps5debug: sceNetSocket() failed";
     }
 
     int32_t one = 1;
@@ -259,15 +247,28 @@ static int start_server(void) {
     memset(&sa.sin_zero[2], 0, 6);
 
     if (sceNetBind(srv, &sa, 0x10) != 0) {
-        notify("ps5debug: sceNetBind(744) failed");
         sceNetSocketClose(srv);
-        return 1;
+        return "ps5debug: sceNetBind(744) failed";
     }
     if (sceNetListen(srv, 8) != 0) {
-        notify("ps5debug: sceNetListen() failed");
         sceNetSocketClose(srv);
-        return 1;
+        return "ps5debug: sceNetListen() failed";
     }
+
+    turboscan_startup_cleanup();              /* reclaim any orphaned /data snapshot files */
+    g_stopgo_resume_signal = 0xFFFFFFFFu;
+    g_stopgo_resume_pid    = 0;
+
+    ScePthread bcast_tid, klog_tid;
+    if (scePthreadCreate(&bcast_tid, NULL, broadcast_thread,
+                         NULL, "ps5debug_bcast") == 0) {
+        scePthreadDetach(bcast_tid);
+    }
+    if (scePthreadCreate(&klog_tid, NULL, klog_server_thread,
+                         NULL, "ps5debug_klog") == 0) {
+        scePthreadDetach(klog_tid);
+    }
+    notify(loaded_msg);
 
     while (1) {
         struct pld_sockaddr_in cli;
@@ -277,6 +278,7 @@ static int start_server(void) {
         if (fd < 0) {
             int err = *sceNetErrnoLoc();
             if (err == 0xA3) goto teardown;
+            sceKernelUsleep(250000);
             continue;
         }
         if (fd == 0) continue;
@@ -314,18 +316,16 @@ teardown:
     if (g_bcast_fd >= 0) {
         sceNetSocketAbort(g_bcast_fd, 3);
         sceNetSocketClose(g_bcast_fd);
-
+        g_bcast_fd = -1;
     }
     if (g_klog_listen_fd >= 0) {
 
         sceNetSocketAbort(g_klog_listen_fd, 3);
     }
-    return 0;
+    return NULL;
 }
 
 static void debugger_server_loop(void) {
-    static const char disconnect_msg[] = "ps5debug-NG disconnected.";
-
     uint32_t fw       = kernel_get_fw_version();
     uint16_t fw_high  = (uint16_t)(fw >> 16);
     unsigned fw_major = ((fw_high >> 12) & 0xF) * 10 + ((fw_high >> 8) & 0xF);
@@ -339,45 +339,13 @@ static void debugger_server_loop(void) {
              "By Pharaoh2k",
              fw_major, fw_minor);
 
-    char     ip_buf[16];
-    uint32_t retry = 0;
-
+    int retry = 0;
     for (;;) {
-        memset(ip_buf, 0, 0x10);
-        net_get_ip_address(ip_buf);
-
-        if (strlen(ip_buf) > 4) {
-
-            {
-                ScePthread klog_tid;
-                if (scePthreadCreate(&klog_tid, NULL, klog_server_thread,
-                                     NULL, "ps5debug_klog") == 0) {
-                    scePthreadDetach(klog_tid);
-                }
-            }
-
-            g_stopgo_resume_signal = 0xFFFFFFFFu;
-            g_stopgo_resume_pid    = 0;
-
-            notify(loaded_msg);
-
-            /* Avoid a tight restart loop (and repeated klog/broadcast thread
-               creation) if start_server fails (e.g. port 744 still bound). */
-            if (start_server() != 0) sceKernelSleep(2);
-            retry = 0;
-            continue;
-        }
-
-        uint32_t next = retry + 1;
-        if (retry == 0) {
-            notify(disconnect_msg);
-            sceKernelSleep(2);
-        } else if (next > 99) {
-            sceKernelSleep(1000);
-        } else {
-            sceKernelSleep(2);
-        }
-        retry = next;
+        /* Loopback can be available before the console has a LAN address. */
+        const char *error = start_server(loaded_msg);
+        if (error && !retry) notify(error);
+        retry = error != NULL;
+        sceKernelSleep(2);
     }
 }
 
