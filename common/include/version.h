@@ -2,7 +2,7 @@
 
 #pragma once
 
-#define PS5DEBUG_NG_VERSION_STR "1.3.3"
+#define PS5DEBUG_NG_VERSION_STR "1.3.4"
 
 #ifndef PS5DEBUG_NG_BUILD_FINGERPRINT_STR
 #define PS5DEBUG_NG_BUILD_FINGERPRINT_STR "unfingerprinted"

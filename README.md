@@ -377,7 +377,7 @@ elfldr from etaHEN-class loaders).
 You should see a system notification confirming the payload is alive:
 
 ```
-ps5debug-NG v1.3.3 [<build fingerprint>] loaded!
+ps5debug-NG v1.3.4 [<build fingerprint>] loaded!
 Firmware: 9.00
 By Pharaoh2k
 ```
