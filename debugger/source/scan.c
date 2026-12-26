@@ -48,6 +48,8 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
     void *out_buf = malloc((size_t)n_entries * sizeof(struct proc_vm_map_entry));
     if (!out_buf) return 1;
 
+    if (proc_fw_has_xom_sigtramp()) proc_xom_reset_pid(pid);
+
     intptr_t cur_entry = *(intptr_t *)(vmspace_buf + 8);
     uint8_t *out_p   = (uint8_t *)out_buf;
     uint8_t *out_end = out_p + (size_t)n_entries * sizeof(struct proc_vm_map_entry);
@@ -74,7 +76,13 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
         if (is_xom_sigtramp) {
             proc_xom_sigtramp_record(pid, map_start, map_end);
         } else if (prot_byte == 4) {
-            prot_byte = 5;
+            if (proc_fw_has_xom_sigtramp()
+                && proc_xom_probe_range(pid, map_start, map_end)) {
+                /* Keep prot = 4 (execute-only) for confirmed HV-enforced NPT XO
+                   VMAs so memory scanners skip them instead of panicking. */
+            } else {
+                prot_byte = 5;
+            }
         }
         *(uint16_t *)(out_p + 0x38) = (uint16_t)prot_byte;
 

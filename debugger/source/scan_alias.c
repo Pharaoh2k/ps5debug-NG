@@ -170,11 +170,13 @@ const void *scan_alias_map(scan_alias_ctx *c, uint64_t tgt, uint64_t len,
         }
 
         if (c->sc_huge) {
+            if (proc_xom_pte_blocked(c->pid, tpage, c->sc_pte)) return NULL;
             tphys = c->sc_phys_base + (tpage - span2m);
         } else {
             uint64_t e = c->span_pt[(tpage >> 12) & 0x1FF];
             if (!(e & SA_PTE_PRESENT)) return NULL;
             if (e & SA_PTE_PCD)        return NULL;
+            if (proc_xom_pte_blocked(c->pid, tpage, e)) return NULL;
             tphys = e & SA_PHYS_MASK;
         }
 

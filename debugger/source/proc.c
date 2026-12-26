@@ -527,6 +527,8 @@ static uint8_t proc_write_mem_status(uint32_t pid, uint64_t addr,
                     "path=dmap result=FAIL rc=%d\n",
                     pid, (unsigned long long)addr,
                     (unsigned long long)len, dmap_rc);
+        if (dmap_rc == PROC_PTW_WRITE_XOM_BLOCKED)
+            return PROC_WRITE_STATUS_INVALID;
         if (dmap_rc == PROC_PTW_WRITE_VERIFY_FAILED)
             return PROC_WRITE_STATUS_VERIFY_FAILED;
         if (PS5DEBUG_FORCE_WRITE_PATH == PS5DEBUG_WRITE_PATH_DMAP)

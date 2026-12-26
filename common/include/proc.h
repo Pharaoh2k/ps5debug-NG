@@ -144,13 +144,20 @@ int proc_ptwalk_span_resolve(uint32_t pid, uint64_t span2m, int *out_huge,
 #define PROC_PTW_WRITE_RESOLVE_FAILED  1
 #define PROC_PTW_WRITE_COPY_FAILED     2
 #define PROC_PTW_WRITE_VERIFY_FAILED   3
+#define PROC_PTW_WRITE_XOM_BLOCKED     4
 
 int proc_ptwalk_write(uint32_t pid, uint64_t va, uint64_t len, const void *src);
 
 int proc_aux_range_contains(uint32_t pid, uint64_t addr, uint64_t len);
 
+#define PTW_PTE_XO (1ULL << 58)
+
 int  proc_fw_has_xom_sigtramp(void);
+void proc_xom_reset_pid(uint32_t pid);
 void proc_xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end);
+void proc_xom_record_range(uint32_t pid, uint64_t start, uint64_t end);
+int  proc_xom_probe_range(uint32_t pid, uint64_t start, uint64_t end);
+int  proc_xom_pte_blocked(uint32_t pid, uint64_t va, uint64_t pte);
 int  proc_xom_phys_overlaps(uint64_t phys, uint64_t len);
 int  proc_xom_va_overlaps(uint32_t pid, uint64_t va, uint64_t len);
 void sw_wp_unmask_exec_bytes(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
