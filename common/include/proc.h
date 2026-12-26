@@ -157,4 +157,6 @@ void sw_wp_unmask_exec_bytes(uint32_t pid, uint64_t addr, uint64_t len, void *bu
 
 int proc_read_mem_status(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
 void proc_read_mem(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
+/* 0 = all `len` bytes read; nonzero = failed or short read (`buf` contents undefined) */
+int proc_read_mem_checked(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
 int proc_write_mem(uint32_t pid, uint64_t addr, uint64_t len, const void *buf);
