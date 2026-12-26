@@ -1231,29 +1231,51 @@ static int sw_wp_consume_retired_segv_raw(uint32_t lwpid, uint64_t fault_addr) {
 }
 
 static void sw_wp_decode_access(int pid, uint64_t rip,
+                                uint32_t trapno, uint32_t err,
+                                int armed_prot, int rw_pgu_mode,
                                 uint64_t *out_size, int *out_read, int *out_write) {
     uint64_t max_bytes = 0;
     int is_read = 0, is_write = 0;
     uint8_t code[15];
-    if (proc_read_mem_status((uint32_t)pid, rip, sizeof(code), code) == 0) {
-        ZydisDecoder dec;
-        ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-        ZydisDecodedInstruction insn;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code, sizeof(code), &insn, ops))) {
-            for (ZyanU8 i = 0; i < insn.operand_count; i++) {
-                const ZydisDecodedOperand *op = &ops[i];
-                if (op->type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
-                if (op->mem.type == ZYDIS_MEMOP_TYPE_AGEN) continue;
-                uint64_t sz = (uint64_t)((op->size + 7u) / 8u);
-                if (sz > max_bytes) max_bytes = sz;
-                if (op->actions & ZYDIS_OPERAND_ACTION_MASK_READ)  is_read  = 1;
-                if (op->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) is_write = 1;
+    if (!proc_xom_va_overlaps((uint32_t)pid, rip, sizeof(code))) {
+        if (proc_read_mem_status((uint32_t)pid, rip, sizeof(code), code) == 0) {
+            ZydisDecoder dec;
+            ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+            ZydisDecodedInstruction insn;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code, sizeof(code), &insn, ops))) {
+                for (ZyanU8 i = 0; i < insn.operand_count; i++) {
+                    const ZydisDecodedOperand *op = &ops[i];
+                    if (op->type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                    if (op->mem.type == ZYDIS_MEMOP_TYPE_AGEN) continue;
+                    uint64_t sz = (uint64_t)((op->size + 7u) / 8u);
+                    if (sz > max_bytes) max_bytes = sz;
+                    if (op->actions & ZYDIS_OPERAND_ACTION_MASK_READ)  is_read  = 1;
+                    if (op->actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) is_write = 1;
+                }
             }
+        } else if ((rip & 0xFFFULL) <= (0x1000ULL - sizeof(code))) {
+            /* Cache unreadable XOM code page so subsequent data watchpoint
+               faults from this NPT XO page skip failing mdbg syscalls. */
+            uint64_t p16k = rip & ~0x3FFFULL;
+            proc_xom_record_range((uint32_t)pid, p16k, p16k + 0x4000ULL);
         }
     }
     if (max_bytes == 0) max_bytes = 8;
-    if (!is_read && !is_write) { is_read = 1; is_write = 1; }
+    if (!is_read && !is_write) {
+        if (armed_prot != 0 && !rw_pgu_mode) {
+            /* PROT_READ (WRONLY-only) page: hardware #PF can only be a write. */
+            is_write = 1;
+        } else if (trapno == 12 /* T_PAGEFLT */ && (err & 0x04u /* PGEX_U */)) {
+            /* Hardware x86-64 #PF error code: PGEX_W (bit 1) distinguishes
+               write vs read even when RIP lies in HV-enforced NPT XO .text. */
+            if (err & 0x02u) is_write = 1;
+            else             is_read  = 1;
+        } else {
+            is_read = 1;
+            is_write = 1;
+        }
+    }
     *out_size  = max_bytes;
     *out_read  = is_read;
     *out_write = is_write;
@@ -1421,8 +1443,12 @@ static int sw_wp_set_handle(int fd, struct cmd_debug_watchpt_packet *wp) {
             unsigned char orig = 0;
             unsigned char int3 = 0xCC;
             if (collision || proc_read_mem_status((uint32_t)pid, wp->address, 1, &orig) != 0) {
+                klog_printf("[sw_wp] EXEC pid=%d idx=%u va=0x%llx rejected (collision=%d or unreadable/XOM)\n",
+                            pid, wp->index, (unsigned long long)wp->address, collision);
                 failed = 1;
             } else if (proc_write_mem((uint32_t)pid, wp->address, 1, &int3) != 0) {
+                klog_printf("[sw_wp] EXEC pid=%d idx=%u va=0x%llx write failed\n",
+                            pid, wp->index, (unsigned long long)wp->address);
                 (void)proc_write_mem((uint32_t)pid, wp->address, 1, &orig);
                 failed = 1;
             } else {
@@ -1446,8 +1472,12 @@ static int sw_wp_set_handle(int fd, struct cmd_debug_watchpt_packet *wp) {
                 if (!pg) {
                     int orig_prot = 0;
                     if (sw_wp_lookup_vm_prot(pid, page_base, &orig_prot) != 0) {
+                        klog_printf("[sw_wp] DATA pid=%d idx=%u va=0x%llx rejected (vm_prot lookup/exec page)\n",
+                                    pid, wp->index, (unsigned long long)wp->address);
                         failed = 1;
                     } else if (wp->breaktype == 1 && !(orig_prot & 2)) {
+                        klog_printf("[sw_wp] DATA pid=%d idx=%u va=0x%llx rejected (WRONLY on non-writable prot=%d)\n",
+                                    pid, wp->index, (unsigned long long)wp->address, orig_prot);
                         failed = 1;
                     } else {
                         pg = sw_wp_alloc_page(page_base, orig_prot);
@@ -1632,6 +1662,8 @@ static int sw_wp_handle_segv_fast(int pid, uint32_t owner, uint64_t fault_addr,
             uint64_t access_size = 8;
             int is_read = 1, is_write = 1;
             sw_wp_decode_access(pid, (uint64_t)regs.r_rip,
+                                regs.r_trapno, regs.r_err,
+                                pg->armed_prot, pg->rw_pgu_mode,
                                 &access_size, &is_read, &is_write);
             matched_mask = sw_wp_match_slots(page_base, fault_addr,
                                              access_size, is_read, is_write);
