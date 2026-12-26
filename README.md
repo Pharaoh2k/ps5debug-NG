@@ -389,26 +389,31 @@ By Pharaoh2k
 ## Writing your own client
 
 The protocol is deliberately simple - a raw TCP client in any language can
-drive it. Example: pinging the server and reading its branding string, in
-Python (don't forget the bit-pair swap on the status word):
+drive it. Example: reading the server's branding string and capability level in
+Python (`CMD_BRANDING` and the other version/info commands reply directly with
+no leading status word; status-bearing commands prefix a bit-pair-swapped
+`uint32` status word):
 
 ```python
 import socket, struct
 
 PACKET_MAGIC = 0xFFAABBCC
 CMD_BRANDING = 0xBD000501
-CMD_SUCCESS  = 0x40000000
 
-def bitswap32(x):
-    x &= 0xFFFFFFFF
-    return ((x << 1) & 0xAAAAAAAA) | ((x >> 1) & 0x55555555)
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("connection closed")
+        buf.extend(chunk)
+    return bytes(buf)
 
 s = socket.create_connection(("<PS5_IP>", 744))
 s.sendall(struct.pack("<III", PACKET_MAGIC, CMD_BRANDING, 0))
-(status_raw,) = struct.unpack("<I", s.recv(4))
-assert bitswap32(status_raw) == CMD_SUCCESS
-(length,) = struct.unpack("<I", s.recv(4))
-print("server branding:", s.recv(length).decode())
+(length,) = struct.unpack("<I", recv_exact(s, 4))
+brand, _, cap = recv_exact(s, length).partition(b"\x00")
+print("server branding:", brand.decode(), "capability:", cap.decode())
 ```
 
 See [PROTOCOL.md](PROTOCOL.md) for the exact byte layout of every command,
