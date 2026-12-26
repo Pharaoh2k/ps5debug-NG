@@ -2167,13 +2167,26 @@ int debug_set_breakpoint_handle(int fd, struct cmd_packet *packet) {
             return 0;
         }
 
-        *(uint32_t *)(bp_entry + 0x08) = 1;
-        *(uint64_t *)(bp_entry + 0x10) = bp->address;
-
-        sys_proc_rw_w0((uint64_t)pid, bp->address, 1, saved_byte_slot, 0);
+        unsigned char orig = 0;
+        if (proc_xom_va_overlaps((uint32_t)pid, bp->address, 1)
+            || proc_read_mem_status((uint32_t)pid, bp->address, 1, &orig) != 0) {
+            klog_printf("[bp] pid=%d va=0x%llx rejected (unreadable/XOM)\n",
+                        pid, (unsigned long long)bp->address);
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
 
         unsigned char int3 = 0xCC;
-        proc_write_mem((uint32_t)pid, bp->address, 1, &int3);
+        if (proc_write_mem((uint32_t)pid, bp->address, 1, &int3) != 0) {
+            klog_printf("[bp] pid=%d va=0x%llx write failed\n",
+                        pid, (unsigned long long)bp->address);
+            net_send_int32(fd, CMD_ERROR);
+            return 0;
+        }
+
+        *saved_byte_slot = (char)orig;
+        *(uint32_t *)(bp_entry + 0x08) = 1;
+        *(uint64_t *)(bp_entry + 0x10) = bp->address;
     } else {
 
         uint32_t was_enabled = *(uint32_t *)(bp_entry + 0x08);
