@@ -42,6 +42,16 @@ in [installer/source/main.c](installer/source/main.c); that file is the source
 of truth. Clients can read the running FW with `CMD_FW_VERSION`, which returns
 the firmware as a decimal `uint16_t` (e.g. `900` for 9.00, `1240` for 12.40).
 
+> **Note on FW 14.xx retail PS5 games:** On FW 14.xx (and expanded to all
+> eligible retail PS5 titles on FW 14.42), Sony's hypervisor enforces
+> execute-only (NPT XO) protection on retail PS5 `.text`. `ps5debug-NG`
+> automatically detects locked `.text`, keeps it at `prot = 4`, and guards
+> scans, DMAP reads/writes, and `int3` breakpoints so the console will not
+> reboot. Data scanning and `WRONLY`/`RDWR` data watchpoints still work
+> normally; for live disassembly, `int3` breakpoints, and `.text` patching on
+> FW 14.xx, run a PS5 FSELF backup with `kstuff-ng-14.xx` (`NOXO=1`) or a PS4
+> title.
+
 ---
 
 ## Primary Features
@@ -56,9 +66,11 @@ the firmware as a decimal `uint16_t` (e.g. `900` for 9.00, `1240` for 12.40).
 - **List virtual memory maps** - ranges, protections, backing names.
 - **Query process metadata** - name, path, titleId, contentId.
 - **Identify the foreground app** (`0xBDDD0006`) - returns pid + titleid +
-  contentid + process name + the game's version, parsed server-side from the
-  title's `param.sfo`. Useful for clients that need to know what's currently
-  running without listing every process.
+  contentid + process name + the game's version, resolved via
+  `sceKernelGetAppInfo()` and parsed server-side from the active title's
+  `param.json` / `param.sfo` (supporting live sandbox `patch0`/`app0` mounts,
+  M.2/external storage, and FSELF dumps). Useful for clients that need to know
+  what's currently running without listing every process.
 - **Server-side stack walk** (`CMD_PROC_READ_STACK`) - the server walks the
   RBP chain itself (up to 64 frames) and bundles each frame's saved-RBP,
   return address, frame-local bytes, and a 200-byte code window around the
@@ -377,7 +389,7 @@ elfldr from etaHEN-class loaders).
 You should see a system notification confirming the payload is alive:
 
 ```
-ps5debug-NG v1.3.4 [<build fingerprint>] loaded!
+ps5debug-NG v1.3.5 [<build fingerprint>] loaded!
 Firmware: 9.00
 By Pharaoh2k
 ```
