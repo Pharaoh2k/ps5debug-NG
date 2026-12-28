@@ -4,8 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/Pharaoh2k/ps5debug-NG/releases/latest"><img src="https://img.shields.io/github/v/release/Pharaoh2k/ps5debug-NG?style=for-the-badge&color=38bdf8&labelColor=0b1529" alt="Latest release"></a>
-  <a href="#supported-firmwares"><img src="https://img.shields.io/badge/PS5_FW-3.00_to_14.42-60a5fa?style=for-the-badge&labelColor=0b1529" alt="Supported PS5 firmware 3.00 to 14.42"></a>
-  <a href="PROTOCOL.md"><img src="https://img.shields.io/badge/Protocol-69_Commands-818cf8?style=for-the-badge&labelColor=0b1529" alt="69 wire protocol commands"></a>
+  <a href="#supported-firmwares"><img src="https://img.shields.io/badge/PS5_FW-3.00--14.42-60a5fa?style=for-the-badge&labelColor=0b1529" alt="Supported PS5 firmware 3.00-14.42"></a>
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-GPL--3.0-34d399?style=for-the-badge&labelColor=0b1529" alt="GPL-3.0 license"></a>
   <a href="https://discord.gg/7bjtgZf4PY"><img src="https://img.shields.io/badge/Discord-Team_Reaper-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=0b1529" alt="Team Reaper Discord"></a>
 </p>
