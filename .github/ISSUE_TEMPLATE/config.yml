@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Team Reaper Discord (Support & Questions)
+    url: https://discord.gg/7bjtgZf4PY
+    about: Ask general usage, setup, or client connection questions on Discord instead of opening an issue.

@@ -1,0 +1,134 @@
+name: Bug report
+description: Report a bug, crash, kernel panic, disconnect, or regression in ps5debug-NG
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill out all required fields after testing on a clean reboot. Reports missing firmware, payload load order, client details, or reproduction steps are very hard to diagnose and may be closed.
+
+  - type: input
+    id: firmware
+    attributes:
+      label: PS5 Firmware
+      description: "Exact firmware version on the console (supported range: 3.00-14.42)."
+      placeholder: "e.g. 14.40, 13.60, 10.01, 4.03"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: console_type
+    attributes:
+      label: Console Model / Type
+      options:
+        - "PS5 Retail (Fat / Slim)"
+        - "PS5 Pro Retail"
+        - "TestKit / DevKit"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ps5debug-NG Version / Build
+      description: Release tag (e.g. v1.3.5) or commit SHA, plus whether you used an official release or a custom build.
+      placeholder: "e.g. v1.3.5 ps5debug-NG.elf (official release)"
+    validations:
+      required: true
+
+  - type: input
+    id: loader
+    attributes:
+      label: Exploit and Payload Loader
+      description: Which jailbreak entrypoint and payload loader were used.
+      placeholder: "e.g. Y2JB + elfldr, etaHEN, WebKit + elfldr, LUA + elfldr"
+    validations:
+      required: true
+
+  - type: textarea
+    id: payloads
+    attributes:
+      label: Other Loaded Payloads / Plugins and Load Order
+      description: List every other payload/plugin loaded (especially kstuff / kstuff-ng version, etaHEN, etc.) and the load order, or state "ps5debug-NG only".
+      placeholder: "e.g. elfldr -> kstuff-ng 1.06.2 -> ps5debug-NG 1.3.5 (or ps5debug-NG only)"
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client Tool and Version
+      description: Which client connected to ps5debug-NG (TCP port 744 / UDP 1010 / klog 3232) and its version.
+      placeholder: "e.g. Cheater-NG 2.0.0, Reaper Studio, Phoenix Studio, custom TCP client"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - "Loading / Startup / Connection (port 744 / 1010)"
+        - "Memory Read / Write / Protections / Alloc"
+        - "Memory Scanning / Turbo Scan / AOB"
+        - "Debugger (Attach / Breakpoints / Watchpoints / Registers)"
+        - "RPC / ELF Loader / Disassembler / Assembler"
+        - "Rest Mode (Suspend / Resume) or Offline Mode"
+        - "Klog Forwarder (port 3232)"
+        - "Other"
+    validations:
+      required: true
+
+  - type: input
+    id: target_app
+    attributes:
+      label: Target Process / Game (if applicable)
+      description: Process name, Title ID, game version, and build type (retail PS5 game, PS5 FSELF backup, or PS4 title). Note that retail PS5 .text on FW 14.xx is HV execute-only (NPT XO).
+      placeholder: "e.g. eboot.bin (PPSA01325 v01.700.000, retail PS5 / PS5 FSELF / PS4 FPKG)"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: previous_version
+    attributes:
+      label: Previous Release Comparison
+      description: Did the same setup work on the previous release (e.g. v1.3.4)?
+      options:
+        - "Worked on previous release (regression)"
+        - "Also fails on previous release"
+        - "First time testing / not tested on previous release"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the exact steps, what you expected, and what actually happened (exact error message, disconnect, freeze, or kernel panic).
+      placeholder: |
+        1. Boot console and run exploit
+        2. Load ps5debug-NG v1.3.5 (and any other payloads)
+        3. Connect with client and run ...
+        4. Observed ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (klog / Client Output)
+      description: Paste or drag-and-drop relevant klog output (port 3232, e.g. `ps5debug` / `port_outer` lines) and client error output. If unavailable (e.g. instant KP), briefly state why.
+      placeholder: "Paste klog or client output (wrap in ``` for readability) or drag-and-drop a .txt/.log file here."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I tested after a clean console reboot (not over a previous or crashed payload session).
+          required: true
+        - label: I searched existing open and closed issues to make sure this is not a duplicate.
+          required: true

@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest an enhancement, optimization, or new protocol capability for ps5debug-NG
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the problem or use case clearly so maintainers can evaluate scope, wire-protocol compatibility, firmware impact, and tradeoffs.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What limitation, pain point, or client workflow would this improve?
+      placeholder: "Describe the issue or goal..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, command/opcode, or change you would like to see.
+    validations:
+      required: true
+
+  - type: input
+    id: target_firmwares
+    attributes:
+      label: Affected Firmwares / Clients
+      description: Which firmware range or client tools does this apply to?
+      placeholder: "e.g. All supported (3.00-14.42), or 14.xx only / Cheater-NG & Reaper Studio"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Additional Context
+      description: Any workarounds considered, protocol notes, references, or logs.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I searched existing issues and PRs to make sure this has not already been requested.
+          required: true
