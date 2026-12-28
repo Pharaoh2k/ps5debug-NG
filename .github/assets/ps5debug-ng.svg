@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="420" viewBox="0 0 1440 420" role="img" aria-labelledby="title desc">
+  <title id="title">ps5debug-NG</title>
+  <desc id="desc">PlayStation 5 debugger payload running inside SceShellCore. Memory inspection, userland debugger, Turbo Scan, Zydis disassembler, and Keystone assembler.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060b16"/>
+      <stop offset="52%" stop-color="#0b1529"/>
+      <stop offset="100%" stop-color="#101f3d"/>
+    </linearGradient>
+    <radialGradient id="cobaltAura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2563eb" stop-opacity=".34"/>
+      <stop offset="100%" stop-color="#2563eb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanAura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity=".18"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2=".25">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#a5b4fc"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="48%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".95" y2="1">
+      <stop offset="0%" stop-color="#172b4d" stop-opacity=".92"/>
+      <stop offset="55%" stop-color="#0f1d38" stop-opacity=".96"/>
+      <stop offset="100%" stop-color="#1a2750" stop-opacity=".95"/>
+    </linearGradient>
+    <linearGradient id="fadeLine" gradientUnits="userSpaceOnUse" x1="74" y1="0" x2="706" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity=".18"/>
+      <stop offset="50%" stop-color="#60a5fa" stop-opacity=".38"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fadeRail" gradientUnits="userSpaceOnUse" x1="74" y1="0" x2="1366" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity=".35"/>
+      <stop offset="55%" stop-color="#60a5fa" stop-opacity=".22"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="traceFade" gradientUnits="userSpaceOnUse" x1="780" y1="0" x2="1440" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity=".06"/>
+      <stop offset="50%" stop-color="#60a5fa" stop-opacity=".34"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity=".12"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".75" fill="#93c5fd" opacity=".13"/>
+    </pattern>
+    <clipPath id="clip">
+      <rect width="1440" height="420" rx="24"/>
+    </clipPath>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#clip)">
+    <!-- Base dark canvas and dot matrix -->
+    <rect width="1440" height="420" fill="url(#bg)"/>
+    <rect width="1440" height="420" fill="url(#dotGrid)"/>
+
+    <!-- Ambient lighting -->
+    <ellipse cx="1165" cy="205" rx="430" ry="310" fill="url(#cobaltAura)"/>
+    <ellipse cx="890" cy="120" rx="340" ry="260" fill="url(#cyanAura)"/>
+
+    <!-- Subtle diagonal light beams -->
+    <path d="M770 420 1190 0M915 420 1335 0M1060 420 1480 0" stroke="#60a5fa" stroke-opacity=".035" stroke-width="68"/>
+
+    <!-- Circuit traces & orbital rings around right emblem -->
+    <g fill="none" stroke="url(#traceFade)" stroke-width="1.25">
+      <ellipse cx="1148" cy="206" rx="268" ry="118" transform="rotate(-18 1148 206)"/>
+      <ellipse cx="1148" cy="206" rx="298" ry="148" transform="rotate(-18 1148 206)" stroke-dasharray="2 9"/>
+      <path d="M780 114 H906 L950 158 H1014"/>
+      <path d="M842 308 H958 L1006 260 H1022"/>
+      <path d="M1274 148 H1338 L1374 112 H1440"/>
+      <path d="M1268 272 H1332 L1372 312 H1440"/>
+    </g>
+
+    <!-- Trace endpoint nodes -->
+    <g fill="#38bdf8">
+      <circle cx="906" cy="114" r="3"/>
+      <circle cx="958" cy="308" r="3"/>
+      <circle cx="1374" cy="112" r="2.5"/>
+    </g>
+    <g fill="#818cf8">
+      <circle cx="1338" cy="148" r="3"/>
+      <circle cx="1332" cy="272" r="3"/>
+      <circle cx="888" cy="236" r="2"/>
+    </g>
+
+    <!-- Right-hand precision debugger emblem -->
+    <g transform="translate(1148 206)">
+      <!-- Drop shadow hex/octagonal module -->
+      <rect x="-126" y="-118" width="252" height="236" rx="30" fill="#040814" opacity=".62"/>
+      <rect x="-118" y="-110" width="236" height="220" rx="26" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.6"/>
+      <rect x="-102" y="-94" width="204" height="188" rx="18" fill="none" stroke="url(#rim)" stroke-opacity=".28" stroke-width="1"/>
+
+      <!-- Precision corner brackets -->
+      <path d="M-92 -66 V-84 H-74 M74 -84 H92 V-66 M-92 66 V84 H-74 M74 84 H92 V66" fill="none" stroke="url(#accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Breakpoint target reticle -->
+      <circle cx="0" cy="-16" r="60" fill="none" stroke="#60a5fa" stroke-opacity=".22" stroke-width="1.5"/>
+      <circle cx="0" cy="-16" r="43" fill="none" stroke="url(#accent)" stroke-opacity=".88" stroke-width="2.5" stroke-dasharray="17 7.5"/>
+      <circle cx="0" cy="-16" r="22" fill="#38bdf8" fill-opacity=".1" stroke="#38bdf8" stroke-width="2"/>
+
+      <!-- Glowing crosshair ticks & center breakpoint node -->
+      <g stroke="url(#accent)" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)" opacity=".55">
+        <path d="M0 -82 V-62 M0 30 V50 M-68 -16 H-48 M48 -16 H68"/>
+        <circle cx="0" cy="-16" r="7.5" fill="#38bdf8"/>
+      </g>
+      <g stroke="url(#accent)" stroke-width="2.6" stroke-linecap="round">
+        <path d="M0 -82 V-62 M0 30 V50 M-68 -16 H-48 M48 -16 H68"/>
+      </g>
+      <circle cx="0" cy="-16" r="7.5" fill="#e0f2fe"/>
+      <circle cx="0" cy="-16" r="4.2" fill="#38bdf8"/>
+
+      <!-- Micro telemetry port pills inside bottom of module -->
+      <g font-family="Consolas,Menlo,monospace" font-size="11" font-weight="600" text-anchor="middle" fill="#93c5fd">
+        <text x="-52" y="76">:744</text>
+        <text x="0" y="76">:755</text>
+        <text x="54" y="76">:3232</text>
+      </g>
+      <circle cx="-73" cy="72" r="2.5" fill="#34d399"/>
+    </g>
+
+    <!-- Left typography block -->
+    <rect x="74" y="68" width="28" height="3" rx="1.5" fill="#38bdf8"/>
+    <text x="116" y="74" font-family="Segoe UI,Inter,Arial,sans-serif" font-size="13" font-weight="600" letter-spacing="3.4" fill="#93b4dc">PLAYSTATION 5 DEBUGGER PAYLOAD</text>
+
+    <!-- Main wordmark -->
+    <text x="70" y="204" font-family="Segoe UI,Inter,Arial,sans-serif" font-size="96" font-weight="700" letter-spacing="-3.5" fill="#f1f5f9">ps5debug<tspan fill="url(#accent)">-NG</tspan></text>
+
+    <!-- Tagline -->
+    <text x="74" y="258" font-family="Segoe UI,Inter,Arial,sans-serif" font-size="20" letter-spacing=".3" fill="#afc4df">In-SceShellCore wire-protocol debugger. Turbo Scan. Zydis &amp; Keystone.</text>
+
+    <!-- Hairline divider -->
+    <path d="M74 298 H706" stroke="url(#fadeLine)" stroke-width="1.2"/>
+
+    <!-- Feature pillars -->
+    <g font-family="Segoe UI,Inter,Arial,sans-serif" font-size="11.5" font-weight="600" letter-spacing="2.2" fill="#819dc4">
+      <text x="74" y="335">FW 3.00-14.42</text>
+      <text x="236" y="335">69 COMMANDS</text>
+      <text x="394" y="335">AVX2 TURBO SCAN</text>
+      <text x="576" y="335">REST MODE SAFE</text>
+    </g>
+    <g fill="#38bdf8" opacity=".75">
+      <circle cx="210" cy="331" r="2"/>
+      <circle cx="370" cy="331" r="2"/>
+      <circle cx="554" cy="331" r="2"/>
+    </g>
+
+    <!-- Bottom signature rail -->
+    <path d="M74 390 H1366" stroke="url(#fadeRail)" stroke-width="1.2"/>
+    <rect x="74" y="389" width="124" height="2.5" rx="1.25" fill="url(#accent)"/>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x=".75" y=".75" width="1438.5" height="418.5" rx="23.25" fill="none" stroke="url(#rim)" stroke-opacity=".26" stroke-width="1.5"/>
+</svg>

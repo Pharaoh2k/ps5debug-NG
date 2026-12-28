@@ -1,312 +1,170 @@
-# ps5debug-NG
+<p align="center">
+  <img src=".github/assets/ps5debug-ng.svg" alt="ps5debug-NG - PlayStation 5 Debugger Payload" width="100%">
+</p>
 
-A debugger payload for jailbroken PlayStation 5 consoles. Ships a userland
-command server that runs inside SceShellCore, letting remote clients inspect
-and manipulate running processes, the kernel itself, and the system UI over a
-simple TCP protocol.
+<p align="center">
+  <a href="https://github.com/Pharaoh2k/ps5debug-NG/releases/latest"><img src="https://img.shields.io/github/v/release/Pharaoh2k/ps5debug-NG?style=for-the-badge&color=38bdf8&labelColor=0b1529" alt="Latest release"></a>
+  <a href="#supported-firmwares"><img src="https://img.shields.io/badge/PS5_FW-3.00_to_14.42-60a5fa?style=for-the-badge&labelColor=0b1529" alt="Supported PS5 firmware 3.00 to 14.42"></a>
+  <a href="PROTOCOL.md"><img src="https://img.shields.io/badge/Protocol-69_Commands-818cf8?style=for-the-badge&labelColor=0b1529" alt="69 wire protocol commands"></a>
+  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-GPL--3.0-34d399?style=for-the-badge&labelColor=0b1529" alt="GPL-3.0 license"></a>
+  <a href="https://discord.gg/7bjtgZf4PY"><img src="https://img.shields.io/badge/Discord-Team_Reaper-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=0b1529" alt="Team Reaper Discord"></a>
+</p>
 
-ps5debug-NG is inspired by Ctn's `ps5debug 1.0b5` and is wire-compatible with
-it - existing clients should work without modification. It is licensed under
-GPL-3.
+<p align="center">
+  <strong>In-SceShellCore debugger payload for jailbroken PlayStation 5 consoles.</strong><br>
+  Wire-compatible with <code>ps5debug 1.0b5</code>, extended with AVX2 Turbo Scan, on-console Zydis &amp; Keystone, Rest Mode survival, and offline support.
+</p>
 
-## Official Discord Server: [Team Reaper](https://discord.gg/7bjtgZf4PY)
-
-## Official PlayStation 4 version [ps4debug-NG](https://github.com/Pharaoh2k/ps4debug-NG)
-
----
-
-## Supported firmwares
-
-The kernel kpatch routine in [installer/source/main.c](installer/source/main.c)
-recognises the following firmware families. Booting on an unsupported FW prints
-`port_outer: kpatch SKIP - unsupported FW magic 0x...` to the kernel log and
-aborts cleanly.
-
-| Family | Point releases recognised                       | Status                                    |
-|--------|-------------------------------------------------|-------------------------------------------|
-| 3.xx   | 3.00, 3.10, 3.20, 3.21                          | Fully Verified                            |
-| 4.xx   | 4.00, 4.02, 4.03, 4.50, 4.51                    | Fully Verified                            |
-| 5.xx   | 5.00, 5.02, 5.10, 5.50                          | Fully Verified                            |
-| 6.xx   | 6.00, 6.02, 6.50                                | Fully Verified                            |
-| 7.xx   | 7.00, 7.01, 7.01.01, 7.20, 7.40, 7.60, 7.61     | Fully Verified                            |
-| 8.xx   | 8.00, 8.20, 8.40, 8.60                          | Fully Verified                            |
-| 9.xx   | 9.00, 9.05, 9.20, 9.40, 9.60                    | Fully Verified                            |
-| 10.xx  | 10.00, 10.01, 10.20, 10.40, 10.60               | Fully Verified                            |
-| 11.xx  | 11.00, 11.20, 11.40, 11.60                      | Fully Verified                            |
-| 12.xx  | 12.00, 12.02, 12.20, 12.40, 12.60, 12.70        | Fully Verified                            |
-| 13.xx  | 13.00, 13.20, 13.40, 13.42, 13.60               | Fully Verified                            |
-| 14.xx  | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40, 14.42 | Verified on 14.40 (SW BPs + SW/page-guard WPs) |
-
-The point releases above are the exact FW magic values recognised by the switch
-in [installer/source/main.c](installer/source/main.c); that file is the source
-of truth. Clients can read the running FW with `CMD_FW_VERSION`, which returns
-the firmware as a decimal `uint16_t` (e.g. `900` for 9.00, `1240` for 12.40).
-
-> **Note on FW 14.xx retail PS5 games:** On FW 14.xx (and expanded to all
-> eligible retail PS5 titles on FW 14.42), Sony's hypervisor enforces
-> execute-only (NPT XO) protection on retail PS5 `.text`. `ps5debug-NG`
-> automatically detects locked `.text`, keeps it at `prot = 4`, and guards
-> scans, DMAP reads/writes, and `int3` breakpoints so the console will not
-> reboot. Data scanning and `WRONLY`/`RDWR` data watchpoints still work
-> normally; for live disassembly, `int3` breakpoints, and `.text` patching on
-> FW 14.xx, run a PS5 FSELF backup with `kstuff-ng-14.xx` (`NOXO=1`) or a PS4
-> title.
+<p align="center">
+  <a href="https://github.com/Pharaoh2k/ps5debug-NG/releases/latest"><strong>Download</strong></a> &nbsp;/&nbsp;
+  <a href="#quick-start">Quick Start</a> &nbsp;/&nbsp;
+  <a href="#supported-firmwares">Firmwares</a> &nbsp;/&nbsp;
+  <a href="#features">Features</a> &nbsp;/&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;/&nbsp;
+  <a href="#network-protocol">Protocol</a> &nbsp;/&nbsp;
+  <a href="#building-from-source">Build</a> &nbsp;/&nbsp;
+  <a href="https://github.com/Pharaoh2k/ps4debug-NG">PS4 Version</a> &nbsp;/&nbsp;
+  <a href="https://github.com/Pharaoh2k/ps5debug-NG/issues/new/choose">Report an Issue</a>
+</p>
 
 ---
 
-## Primary Features
+**ps5debug-NG** is a high-performance debugger payload for jailbroken PlayStation 5 consoles. It injects a resident TCP wire-protocol command server inside `SceShellCore`, enabling remote and on-console clients to inspect and modify running processes, debug live threads, scan memory at DRAM bandwidth, disassemble or assemble x86-64 code on-console, and access kernel memory.
 
-### Process inspection and manipulation
-- **Enumerate processes** (process name + pid list).
-- **Read and write target memory** in streamed chunks.
-- **Truthful writes** - pipe setup and transfer results are checked, every
-  accepted DMAP or mdbg write is read back, and single/multi-write replies
-  expose failure. Low-byte-`0xFF` transfers use a preserve-and-shift workaround
-  for FW 10.01; its adjacent byte must remain stable during the operation.
-- **List virtual memory maps** - ranges, protections, backing names.
-- **Query process metadata** - name, path, titleId, contentId.
-- **Identify the foreground app** (`0xBDDD0006`) - returns pid + titleid +
-  contentid + process name + the game's version, resolved via
-  `sceKernelGetAppInfo()` and parsed server-side from the active title's
-  `param.json` / `param.sfo` (supporting live sandbox `patch0`/`app0` mounts,
-  M.2/external storage, and FSELF dumps). Useful for clients that need to know
-  what's currently running without listing every process.
-- **Server-side stack walk** (`CMD_PROC_READ_STACK`) - the server walks the
-  RBP chain itself (up to 64 frames) and bundles each frame's saved-RBP,
-  return address, frame-local bytes, and a 200-byte code window around the
-  return address into one response. Clients avoid paying many TCP round-trips
-  per stack frame.
-- **Change memory protection** on arbitrary target regions.
-- **Allocate / free / hint-allocate** memory inside any target process. Plain
-  allocations are served from a server-side **per-pid arena** (one hijack per 16 MB
-  segment, then zero-hijack sub-allocation) so heavy concurrent allocation no longer
-  trips the thread-hijack crash; transparent to clients, toggleable via `0xBDAACC24`.
+Inspired by Ctn's `ps5debug 1.0b5` and fully wire-compatible with existing clients. Looking for the PlayStation 4 edition? See **[ps4debug-NG](https://github.com/Pharaoh2k/ps4debug-NG)**.
 
-### In-target code execution
-- **Call arbitrary functions** with up to six SysV ABI register arguments and
-  read back `rax` (`CMD_PROC_CALL`) - serviced kernel-side via `sys_proc_cmd`.
-- **Install an RPC stub** (`CMD_PROC_INTALL`, opcode `0xBDAA0005`; note the
-  source spelling). In the current build this handler is a stub that returns a
-  `0` handle and performs no injection.
-- **Load ELFs** into a target process - either jump to the entry point
-  immediately (`CMD_PROC_ELF`) or return the entry for later invocation
-  (`CMD_PROC_ELF_RPC`).
+## At a Glance
 
-### Full userland debugger
-- **Attach** to a single target with `CMD_DEBUG_ATTACH` (sets up an async
-  interrupt channel back to the client).
-- **Software breakpoints** - up to **30** slots, transparent `0xCC` injection.
-- **Hardware watchpoints** - up to **4** DR0-DR3 slots with read / write /
-  read-write and 1/2/4/8-byte granularity.
-- **Thread control** - list, suspend, resume, single-step, per-thread step.
-- **Full register access** - general-purpose, FPU + YMM (AVX), debug registers,
-  and the FS/GS segment base addresses (TLS pointers).
-- **Continue / stop / halt** the whole process from one command.
-- **Asynchronous interrupt packets** delivered on a separate TCP connection so
-  the client never polls.
+| Capability | Summary |
+| :--- | :--- |
+| **Firmware Coverage** | Dedicated kernel patches across **3.00 to 14.42** (`3.xx` through `14.xx`), with automatic FW 14.xx retail NPT XO protection guards. |
+| **Memory & Process Control** | Streamed R/W with readback-verified writes, VM map listing, foreground app resolution (`0xBDDD0006`), server-side RBP stack walk, and 16 MB per-PID allocation arena. |
+| **Userland Debugger** | `SceShellCore`-origin `PT_ATTACH`, 30 software breakpoints, 4 hardware / page-guard watchpoints, thread stepping, GPR/FPU/YMM/FS/GS registers, and dedicated async interrupt channel (`:755`). |
+| **AVX2 Turbo Scan** | Opt-in capability-gated scanning engine (`0xBDAACC10`-`0xBDAACC17`) with 256-bit SIMD compare, server-resident survivors, unknown-value snapshots, multi-segment support, and page-table aliasing. |
+| **On-Console Reversing** | Built-in **Zydis** x86-64 disassembler + RIP-relative xref extraction and built-in **Keystone** LLVM-MC assembler (`0xBDAA0024`), plus RPC calls and ELF injection. |
+| **Offline & Rest Mode Ready** | Listens immediately on `127.0.0.1:744` without waiting for LAN, survives Rest Mode (S3 suspend/resume) without reloading, and streams kernel logs on TCP `:3232`. |
 
-### Kernel access
-- Get the **kernel base address**.
-- **Read** arbitrary kernel memory.
-- **Write** arbitrary kernel memory.
+---
 
-### Built-in Zydis disassembler
-Large memory regions never leave the PS5. Three server-side decoder commands
-keep bandwidth low:
-- `CMD_PROC_DISASM_REGION` - packed 32-byte-per-instruction stream with
-  control-flow, memory-operand, and RIP-relative metadata.
-- `CMD_PROC_EXTRACT_CODE_XREFS` - all resolved RIP-relative operand targets in
-  a region, streamed (not deduplicated server-side).
-- `CMD_PROC_FIND_XREFS_TO` - only instructions whose RIP-relative target equals
-  a specific address.
+## Quick Start
 
-### Built-in Keystone assembler (x86-64)
-A cross-compiled LLVM-MC Keystone (x86-only, no exceptions / no RTTI, static
-~4 MB) is embedded in the payload, exposed via the raw-literal opcode
-`0xBDAA0024`. Lets clients assemble asm text into machine code on the console
-itself.
-- Pure userspace - needs no attached process and no `CMD_PROC_AUTH` handshake.
-- Request: `u64 base_addr; u32 ks_opt_syntax;` + asm text (NUL not required).
-  `ks_opt_syntax` defaults to Intel; pass 1/2/4/8/0x10 for Intel/ATT/NASM/MASM/GAS.
-- Response: `CMD_SUCCESS` + `u32 byte_len; u32 insn_count;` + machine bytes,
-  or `CMD_ERROR` + `u32 ks_errno; u32 msg_len;` + Keystone's human-readable error.
-- The opcode is deliberately a raw literal (no `CMD_*` macro) so the published
-  `CMD_*` set that some clients enumerate stays unchanged.
+1. **Download** `ps5debug-NG.elf` from the [latest release](https://github.com/Pharaoh2k/ps5debug-NG/releases/latest).
+2. **Send the payload** using a compatible `umtx`-based ELF loader (such as `elfldr`).
+3. **Wait for the system notification** confirming TCP port `744` is listening:
 
-### Memory scanning
-- **Value scan** (`CMD_PROC_SCAN`) - single-pass, 12 value types × 13 compare
-  modes (exact, fuzzy, bigger/smaller, between, increased, decreased, changed,
-  etc.).
-- **Iterative scan** (`SCAN_START` → `SCAN_COUNT` → `SCAN_GET`) - narrows a
-  result set over many passes. The client holds the candidate list and streams
-  it back each pass; the server re-reads memory and re-compares.
-- **AOB scan** (`CMD_PROC_SCAN_AOB`) - byte patterns with a per-byte wildcard
-  mask.
-- **Multi-pattern AOB scan** (`CMD_PROC_SCAN_AOB_MULTI`) - many patterns in
-  one pass.
-- **Auth-gated** - only the iterative scan trio (`SCAN_START` / `SCAN_COUNT` /
-  `SCAN_GET`) requires a prior `CMD_PROC_AUTH` handshake; the value scan and the
-  AOB scans do not.
+```text
+ps5debug-NG v1.3.5 [<build fingerprint>] loaded!
+Firmware: 9.00
+By Pharaoh2k
+```
 
-### Turbo scan family (v1.3.0, additive + capability-gated)
-A faster, opt-in scan path (`CMD_PROC_TURBOSCAN_*`, `0xBDAACC10`-`0xBDAACC17`) that
-runs alongside the legacy and iterative scanners, which are byte-for-byte
-unchanged. A client detects it via `CMD_PROC_TURBOSCAN_CAPS` and falls back to the
-iterative trio when it (or a specific engine) is absent. Result format mirrors the
-iterative scan, so clients reuse one parser.
-- **SIMD comparator** - typed AVX2 (256-bit) exact-match inner loop, ~25-32x the
-  per-element compare of the legacy path (`TSE_SIMD_COMPARE`).
-- **Server-resident result sets** (`TSE_SERVER_RESIDENT`) - the survivor set can
-  live in a per-connection server buffer instead of being re-uploaded each pass;
-  rescans refresh each survivor's baseline so "since last scan" deltas work without
-  the client holding state. `CMD_PROC_TURBOSCAN_GET` fetches values on demand.
-- **Unknown-initial-value scans** (`TSE_SNAPSHOT`) - a server-side value snapshot
-  (RAM, or an NVMe `/data` file for large regions) drives
-  increased/decreased/changed narrowing with no known starting value, materialising
-  to a compact record list once survivors get sparse. Dense snapshots use a bitmap;
-  Simple float snapshots use survivor records from the start. By default the seed **drops
-  all-zero slots** (most memory is zeroed and rarely useful); `TS_SNAPSHOT_INCLUDE_ZEROS`
-  keeps them.
-- **Multi-segment scans** (`TSE_SNAPSHOT_SEGMENTS`) - a single session can cover a
-  list of disjoint regions (`TS_SNAPSHOT_SEGMENTS` + a trailing segment list) instead
-  of one contiguous range, for both an unknown-value snapshot (`TS_SNAPSHOT`) and a
-  known-value server-resident scan (`TS_SERVER_RESIDENT`). The slot/record space spans
-  only the mapped segments, so unmapped gaps between selected modules/sections are never
-  read and storage scales with the selected bytes - letting a scattered selection use
-  the turbo server-side path instead of falling back to per-section streaming. (When a
-  segmented resident scan overflows the server buffer it declines with an empty result
-  stream and the client streams per-section itself.)
-- **Snapshot storage tuning** (`TSE_SNAPSHOT_CONFIG`, `CMD_PROC_TURBOSCAN_CONFIG`) - the
-  client can set the **RAM threshold** (how large the value store may be before it spills
-  to disk; default 512 MiB) and the **spill directory** (default `/data`; the encrypted
-  internal partition can be slow, so an extended NVMe `/mnt/ext1` or USB `/mnt/usb0` is
-  often much faster). Spill writes use 16 MiB chunks.
-- **Aliasing read engine** (`TSE_ALIASING`, opt-in, default off) - maps the
-  target's physical pages into the server's address space via guarded page-table
-  writes so the scan reads in place at DRAM bandwidth instead of copying.
-  Layout-agnostic (4K / 2MB / 1GB pages); enabled per request with
-  `TS_USE_ALIASING`, and always falls back to the normal read path on any
-  guard/verify miss (mdbg is the floor).
-- **Parallel compare** (`TSE_PARALLEL_COMPARE`, opt-in, default off) - with
-  `TS_PARALLEL_COMPARE` on an aliased exact-match streaming scan, the server splits
-  the scan across worker threads. This is for **single-connection** clients: a
-  multi-connection client parallelizes better by opening more connections (the server
-  threads per connection) and should leave this clear. Don't set both - they
-  over-subscribe. Same wire result either way.
-- **Rescan aliasing** (`TSE_RESCAN_ALIASING`, opt-in, default off) - with
-  `TS_RESCAN_ALIASING` on a `COUNT` rescan, full-size (gap-bridged, contiguous)
-  survivor windows read via the aliasing engine instead of mdbg (~2-3x on
-  dense/moderate-density rescans; the win grows as survivors stay dense). Tiny
-  scattered windows and any alias miss stay on mdbg. The survivor set is
-  per-connection, so it is single-connection by nature; a multi-connection client
-  must not enable it across many connections at once. Same wire result either way.
-- **Float policy offload** (`TSE_FLOAT_POLICY`, `TSE_COMPACT_SIMPLE_SNAPSHOT`) - clients may send
-  `TS_FLOAT_SIMPLE` plus the configured exponent-distance threshold so the server
-  excludes extreme/denormal float and double candidates from survivor membership,
-  later narrowing, and streaming/GET transfer. `TS_FLOAT_EXACT` makes exact-value
-  float/double scans use numeric IEEE equality instead of the legacy fuzzy
-  comparison. The policy is enforced consistently during streaming START,
-  snapshot creation, and every resident or client-driven COUNT rescan. When Simple
-  seeds a snapshot, filtering now happens before storage: only survivor records are
-  written, no raw-slot bitmap is allocated, optional First/Previous values are embedded
-  per record, and each later narrow compacts the stream again. The dedicated compact
-  capability bit lets clients distinguish this storage guarantee from older payloads
-  that advertised float-policy correctness but still used dense snapshot backing.
-- **Region classify** (`0xBDAACC16`) - returns every readable region with its cache
-  attribute (uncached `PCD` leaf-PTE bit) and a measured read throughput, so the client
-  can offer the user a per-region "exclude uncached/slow" choice (e.g. the GPU/Garlic
-  blob, which reads ~40 MB/s and is rarely worth scanning). The server never drops
-  anything - exclusion is the client's opt-in, user-overridable decision, default scan
-  everything. The opcode is a raw literal (no `CMD_*` macro) so the enumerated `CMD_*`
-  set stays unchanged.
-- **Cancel** (`0xBDAACC17`, v1.3.1) - abort a long scan mid-flight (e.g. an unknown-value
-  snapshot over a huge region). Sent from a second connection, since the scanning
-  connection is busy streaming; a cancelled snapshot create returns `snapshot_ok=0`.
-- **Auth-gated** - `TURBOSCAN_START` / `_COUNT` / `_GET` / `_END` / `_CANCEL` require the
-  `CMD_PROC_AUTH` handshake (like the iterative trio); `TURBOSCAN_CAPS` does not.
+4. **Connect your client** to `<PS5_IP>:744` (or `127.0.0.1:744` for on-console clients), or auto-discover the console via UDP broadcast on port `1010` (`0xFFFFAAAA`).
 
-### System UI integration
-- **Push notifications** to the user's screen with arbitrary UTF-8 text.
-- **Print** to the kernel console.
-- **Reboot** the console.
+> [!TIP]
+> **Offline & Rest Mode behavior:** The server starts without waiting for a LAN IP and **survives Rest Mode (suspend/resume)** without needing to be reloaded. Connected clients see a clean disconnect on port `744` when entering Rest Mode and can simply reconnect after wake. On a failed startup or wake transition, the server retries automatically after two seconds.
 
-### Klog forwarder
-- TCP **3232** streams the kernel log to a connected client (host-side
-  `klog reader` style). Survives suspend/resume the same as the main server.
+---
 
-### Discovery
-- A UDP broadcast responder on port `1010` echoes a handshake magic
-  (`0xFFFFAAAA`) so clients can find the PS5 on the LAN without hard-coding
-  an IP.
+## Supported Firmwares
 
-### Offline and rest-mode support
-- On-console clients can use `127.0.0.1:744`. The listener starts without
-  waiting for a LAN address. Remote clients still need a network connection.
-- The payload **survives suspend / resume** without needing to be reloaded.
-  After a rest-mode shutdown or a failed startup, the server waits two
-  seconds before retrying. The loaded notification appears once TCP is listening.
-- Clients see a clean disconnect on port 744 when rest mode begins and can
-  simply reconnect after wake.
+The kernel `kpatch` routine in [installer/source/main.c](installer/source/main.c) recognizes every point release below. Unsupported firmwares log `port_outer: kpatch SKIP - unsupported FW magic 0x...` to `klog` and abort cleanly. Clients can query the running firmware via `CMD_FW_VERSION`, which returns a decimal `uint16_t` (for example, `900` for `9.00` or `1240` for `12.40`).
 
-### Performance-oriented design
-- Non-blocking sockets with `TCP_NODELAY`, `SO_KEEPALIVE`, large transfer
-  chunks.
-- Zydis amalgamation compiled at `-O3 -DNDEBUG` for maximum decode throughput.
-- Link-time dead stripping (`-ffunction-sections -fdata-sections
-  -Wl,--gc-sections`).
-- Interrupt packets streamed over a dedicated side channel to avoid blocking
-  the command loop.
+| Family | Point Releases Recognized | Status |
+| :--- | :--- | :--- |
+| **3.xx** | `3.00`, `3.10`, `3.20`, `3.21` | Fully Verified |
+| **4.xx** | `4.00`, `4.02`, `4.03`, `4.50`, `4.51` | Fully Verified |
+| **5.xx** | `5.00`, `5.02`, `5.10`, `5.50` | Fully Verified |
+| **6.xx** | `6.00`, `6.02`, `6.50` | Fully Verified |
+| **7.xx** | `7.00`, `7.01`, `7.01.01`, `7.20`, `7.40`, `7.60`, `7.61` | Fully Verified |
+| **8.xx** | `8.00`, `8.20`, `8.40`, `8.60` | Fully Verified |
+| **9.xx** | `9.00`, `9.05`, `9.20`, `9.40`, `9.60` | Fully Verified |
+| **10.xx** | `10.00`, `10.01`, `10.20`, `10.40`, `10.60` | Fully Verified |
+| **11.xx** | `11.00`, `11.20`, `11.40`, `11.60` | Fully Verified |
+| **12.xx** | `12.00`, `12.02`, `12.20`, `12.40`, `12.60`, `12.70` | Fully Verified |
+| **13.xx** | `13.00`, `13.20`, `13.40`, `13.42`, `13.60` | Fully Verified |
+| **14.xx** | `14.00`, `14.10`, `14.20`, `14.22`, `14.23`, `14.40`, `14.42` | Verified on `14.40` (SW BPs + SW/page-guard WPs) |
+
+> [!NOTE]
+> **FW 14.xx retail PS5 games (NPT XO):** On FW 14.xx (and expanded to all eligible retail PS5 titles on FW 14.42), Sony's hypervisor enforces execute-only (NPT XO) protection on retail PS5 `.text`. `ps5debug-NG` automatically detects locked `.text`, keeps it at `prot = 4`, and guards scans, DMAP reads/writes, and `int3` breakpoints so the console will not reboot. Data scanning and `WRONLY`/`RDWR` data watchpoints work normally; for live disassembly, `int3` breakpoints, and `.text` patching on FW 14.xx, run a PS5 FSELF backup with `kstuff-ng` (`NOXO=1`) or a PS4 title.
+
+---
+
+## Features
+
+### Core Subsystems
+
+| Subsystem | Highlights |
+| :--- | :--- |
+| **Process & Memory** | Process enumeration, streamed R/W, readback-verified writes (DMAP & mdbg, plus FW 10.01 low-byte `0xFF` preserve-and-shift), VM maps, metadata, foreground app (`0xBDDD0006` via `sceKernelGetAppInfo()` + `param.json`/`param.sfo`), server-side RBP stack walk (`CMD_PROC_READ_STACK`, up to 64 frames + 200 B code windows), `mprotect`, and a server-side 16 MB per-PID allocation arena (toggleable via `0xBDAACC24`). |
+| **Live Debugger** | Single-target `CMD_DEBUG_ATTACH` with async interrupt channel (`:755`), 30 transparent `0xCC` software breakpoints, 4 hardware watchpoints (DR0-DR3, R/W/RW, 1/2/4/8 B), thread list/suspend/resume/single-step, full GPR + FPU/YMM (AVX) + debug registers + FS/GS TLS base pointers, and whole-process continue/stop/halt. |
+| **Code Execution & Kernel** | `CMD_PROC_CALL` (up to 6 SysV ABI args + `rax` return via `sys_proc_cmd`), ELF loading (`CMD_PROC_ELF`, `CMD_PROC_ELF_RPC`), kernel base lookup, and arbitrary kernel read/write. (`CMD_PROC_INTALL` / `0xBDAA0005` is currently a stub returning handle `0`.) |
+| **Zydis & Keystone** | Built-in `-O3 -DNDEBUG` Zydis disassembler (`CMD_PROC_DISASM_REGION`, `CMD_PROC_EXTRACT_CODE_XREFS`, `CMD_PROC_FIND_XREFS_TO`) and embedded ~4 MB static x86-64 Keystone LLVM-MC assembler (`0xBDAA0024`, Intel/AT&T/NASM/MASM/GAS syntax, pure userspace with no attach or auth required). |
+| **Memory Scanning** | Single-pass value scan (`CMD_PROC_SCAN`, 12 types x 13 compare modes), iterative scan trio (`SCAN_START`/`SCAN_COUNT`/`SCAN_GET`, auth-gated), single/multi-pattern wildcard AOB scans (`CMD_PROC_SCAN_AOB`, `CMD_PROC_SCAN_AOB_MULTI`), and the additive **Turbo Scan** family (`0xBDAACC10`-`0xBDAACC17`). |
+| **System & Diagnostics** | UTF-8 on-screen notifications, kernel console print, console reboot, TCP `:3232` klog forwarder (survives Rest Mode), UDP `:1010` LAN discovery (`0xFFFFAAAA`), and non-blocking `TCP_NODELAY`/`SO_KEEPALIVE` socket loop. |
+
+<details>
+<summary><strong>Deep Dive: Turbo Scan Engine (v1.3+, capability-gated)</strong></summary>
+
+The Turbo Scan family (`CMD_PROC_TURBOSCAN_*`, `0xBDAACC10`-`0xBDAACC17`) runs alongside the unchanged legacy and iterative scanners. Clients probe `CMD_PROC_TURBOSCAN_CAPS` (no auth required) and fall back cleanly when absent. All other `TURBOSCAN_*` commands require a prior `CMD_PROC_AUTH` handshake.
+
+- **AVX2 SIMD Comparator (`TSE_SIMD_COMPARE`):** Typed 256-bit exact-match inner loop delivering ~25-32x the per-element throughput of the legacy scanner.
+- **Server-Resident Survivors (`TSE_SERVER_RESIDENT`):** Keeps the survivor set in a per-connection server buffer across rescans, refreshing baselines for "since last scan" deltas and serving values on demand via `CMD_PROC_TURBOSCAN_GET`.
+- **Unknown-Initial-Value Snapshots (`TSE_SNAPSHOT`):** Server-side snapshots in RAM or spilled to NVMe/USB in 16 MiB chunks drive increased/decreased/changed narrowing. Drops all-zero slots by default (`TS_SNAPSHOT_INCLUDE_ZEROS` keeps them).
+- **Multi-Segment Scans (`TSE_SNAPSHOT_SEGMENTS`):** Covers disjoint module/section selections in one session without reading unmapped gaps (supported for both `TSE_SNAPSHOT` and `TSE_SERVER_RESIDENT`).
+- **Snapshot Storage Tuning (`TSE_SNAPSHOT_CONFIG`, `CMD_PROC_TURBOSCAN_CONFIG`):** Configurable RAM spill threshold (default 512 MiB) and spill directory (default `/data`, or faster external mounts such as `/mnt/ext1` or `/mnt/usb0`).
+- **Page-Table Aliasing (`TSE_ALIASING`, opt-in):** Maps target physical pages (4K / 2MB / 1GB) into server VA space via guarded PTE writes to scan at DRAM bandwidth (`TS_USE_ALIASING`), automatically falling back to `mdbg` on any guard miss.
+- **Parallel Compare (`TSE_PARALLEL_COMPARE`, opt-in):** Splits aliased exact-match streaming scans across worker threads for single-connection clients (`TS_PARALLEL_COMPARE`). Multi-connection clients should parallelize via connections instead of setting this flag.
+- **Rescan Aliasing (`TSE_RESCAN_ALIASING`, opt-in):** Uses aliasing for contiguous/gap-bridged `COUNT` rescan windows (~2-3x speedup on dense rescans; single-connection only).
+- **Float Policy Offload (`TSE_FLOAT_POLICY`, `TSE_COMPACT_SIMPLE_SNAPSHOT`):** Enforces `TS_FLOAT_SIMPLE` (exponent-distance filtering) and `TS_FLOAT_EXACT` (IEEE equality) server-side across streaming starts, snapshots, and rescans. Simple snapshots store compact survivor records with optional First/Previous values instead of allocating a raw-slot bitmap.
+- **Region Classify (`0xBDAACC16`):** Reports every readable region's cache attribute (uncached `PCD` leaf-PTE bit) and measured read throughput so clients can optionally skip slow uncached regions (such as GPU/Garlic).
+- **Mid-Flight Cancel (`0xBDAACC17`, v1.3.1+):** Aborts long scans or snapshot builds from a second TCP connection (`snapshot_ok=0`).
+
+</details>
+
+<details>
+<summary><strong>Deep Dive: Built-in Keystone Assembler (<code>0xBDAA0024</code>) &amp; Zydis Decoder</strong></summary>
+
+- **Keystone x86-64 (`0xBDAA0024`):** Pure userspace, requires no attached process and no `CMD_PROC_AUTH`.
+  - **Request:** `u64 base_addr; u32 ks_opt_syntax;` followed by assembly text (NUL not required). `ks_opt_syntax` defaults to Intel (`1`=Intel, `2`=AT&T, `4`=NASM, `8`=MASM, `0x10`=GAS).
+  - **Response:** `CMD_SUCCESS` + `u32 byte_len; u32 insn_count;` + machine bytes, or `CMD_ERROR` + `u32 ks_errno; u32 msg_len;` + human-readable error.
+- **Zydis Disassembler:** Compiled in decoder-only amalgamation mode (`ZYAN_NO_LIBC`, `-O3 -DNDEBUG`) exposing:
+  - `CMD_PROC_DISASM_REGION` - packed 32-byte-per-instruction stream with control-flow, memory-operand, and RIP-relative metadata.
+  - `CMD_PROC_EXTRACT_CODE_XREFS` - streams all resolved RIP-relative operand targets in a region.
+  - `CMD_PROC_FIND_XREFS_TO` - filters instructions referencing a specific target address.
+
+</details>
 
 ---
 
 ## Architecture
 
-The deployable artifact `ps5debug-NG.elf` is a two-component build:
+<p align="center">
+  <img src=".github/assets/ps5debug-ng-arch.svg" alt="ps5debug-NG Two-Component Runtime Architecture" width="100%">
+</p>
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                       ps5debug-NG.elf                        │
-│                                                              │
-│   ┌───────────────────┐    injects   ┌───────────────────┐   │
-│   │   installer ELF   │─────────────▶│   debugger ELF    │   │
-│   │ (umtx-loaded PIE) │              │ (in SceShellCore) │   │
-│   └───────────────────┘              └────────┬──────────┘   │
-│                                               │              │
-│                              ┌────────────────▼─────────┐    │
-│                              │  - TCP server   :744     │    │
-│                              │  - debug async  :755     │    │
-│                              │  - klog forward :3232    │    │
-│                              │  - UDP bcast    :1010    │    │
-│                              └──────────────────────────┘    │
-└──────────────────────────────────────────────────────────────┘
-```
+`ps5debug-NG.elf` is a two-component build:
 
-- **installer** - umtx-loaded SDK PIE. Finds SceShellCore, sets up the
-  target's KEX state and syscall-origin filter, then calls the SCE-side
-  `inject_remote_thread_create` primitive to run the embedded debugger as
-  a SceShellCore-internal thread.
-- **debugger** - runs inside SceShellCore once injected. Implements the
-  wire protocol, breakpoints / watchpoints / single-step, memory scan, RPC,
-  and ELF inject. Built into `debugger/build/debugger.elf`, then embedded as
-  a `.rodata` blob into the installer via `.incbin`.
+1. **Installer ELF (`installer/`):** `umtx`-loaded SDK PIE. Locates `SceShellCore`, applies firmware-specific kernel patches (`kpatch`) and syscall-origin setup, and invokes `inject_remote_thread_create` to launch the embedded debugger inside `SceShellCore`.
+2. **Debugger ELF (`debugger/`):** Built into `debugger/build/debugger.elf`, embedded as a `.rodata` blob into the installer via `.incbin`, and executed as a resident thread inside `SceShellCore`.
 
-Running the wire protocol from inside SceShellCore is what lets `PT_ATTACH`
-on game pids look kernel-side like an SCE-originated debug attach, which
-PS5's AppContext gating allows. A standalone process doing `PT_ATTACH` gets
-the game flagged and stops progressing.
+Running inside `SceShellCore` ensures that `PT_ATTACH` on game PIDs appears kernel-side as an SCE-originated debug attach accepted by PS5's AppContext gating (whereas attaching from a standalone process flags and stalls the target game).
 
 ---
 
-## Network protocol at a glance
+## Network Protocol
 
-| Port  | Proto | Direction      | Purpose                              |
-|-------|-------|----------------|--------------------------------------|
-| 744   | TCP   | client → PS5   | Command server                       |
-| 755   | TCP   | PS5 → client   | Async debug interrupts               |
-| 3232  | TCP   | PS5 → client   | Kernel log forwarder                 |
-| 1010  | UDP   | bidirectional  | Discovery beacon (`0xFFFFAAAA`)      |
+### Ports
 
-Every command begins with a 12-byte header:
+| Port | Protocol | Direction | Purpose |
+| :--- | :--- | :--- | :--- |
+| **`744`** | TCP | Client -> PS5 | Main wire-protocol command server |
+| **`755`** | TCP | PS5 -> Client | Asynchronous debug interrupt stream |
+| **`3232`** | TCP | PS5 -> Client | Live kernel log (`klog`) forwarder |
+| **`1010`** | UDP | Bidirectional | LAN discovery beacon (`0xFFFFAAAA`) |
+
+### Packet Format & Command Coverage
+
+Every command starts with a 12-byte little-endian header:
 
 ```c
 struct cmd_packet {
@@ -316,95 +174,20 @@ struct cmd_packet {
 };
 ```
 
-Followed by the command's fixed request struct (if any) and any trailing
-variable-length payload. The reply shape is per-command: most replies begin
-with a `uint32_t` status word (some commands send two, and the info/version
-commands send their data with no status word at all) - see
-[PROTOCOL.md](PROTOCOL.md) for the exact sequence of each.
+> [!IMPORTANT]
+> **Status word bit-pair swap:** On PS5, status `uint32_t` values are transmitted with adjacent even/odd bit pairs swapped (`net_send_int32`). Clients must either un-swap incoming status words before comparing against server constants (`CMD_SUCCESS = 0x40000000`) or compare raw words against pre-swapped values (`CMD_SUCCESS = 0x80000000`). Subsequent payload bytes are raw. Info/version commands reply directly without a leading status word.
 
-**Note on status words.** The status `uint32_t` on PS5 is transmitted with
-its bit pairs swapped (`net_send_int32` swaps even/odd-bit positions). Clients
-must account for the swap - either un-bitswap the incoming word and compare to
-the server-side constants (`CMD_SUCCESS = 0x40000000`, etc., as the example
-below does), or compare the raw word against the pre-swapped values
-(`CMD_SUCCESS = 0x80000000`, etc.). Subsequent payload bytes are sent raw.
+| Namespace | Count | Representative Commands |
+| :--- | :---: | :--- |
+| **Info / Ping** | 5 | `VERSION`, `FW_VERSION`, `BRANDING`, `PLATFORM_ID`, `NOP` |
+| **Process** | 35 | `READ`, `WRITE`, `MAPS`, `CALL`, `SCAN_*`, `TURBOSCAN_*`, `DISASM_*`, `0xBDAA0024` |
+| **Debug** | 20 | `ATTACH`, `SET_BREAKPOINT`, `GETREGS`, `GET_FSGS_BASE`, `STEP`, `CONTINUE` |
+| **Kernel R/W** | 3 | `KERN_BASE`, `KERN_READ`, `KERN_WRITE` |
+| **Console** | 6 | `NOTIFY`, `PRINT`, `REBOOT`, `INFO`, `END`, `FOREGROUND_APP` |
+| **Total** | **69** | Full spec with packet layouts & `file:line` citations in **[PROTOCOL.md](PROTOCOL.md)** |
 
-**Full protocol specification:** [PROTOCOL.md](PROTOCOL.md) - every command,
-every packet struct, every enum, every status code, with `file:line`
-citations.
-
----
-
-## Command coverage
-
-| Namespace     | Count | Examples                                                   |
-|---------------|-------|------------------------------------------------------------|
-| Info / ping   | 5     | `VERSION`, `FW_VERSION`, `BRANDING`, `PLATFORM_ID`, `NOP`  |
-| Process       | 35    | `READ`, `WRITE`, `MAPS`, `CALL`, `SCAN_*`, `TURBOSCAN_*`, `DISASM_*` |
-| Debug         | 20    | `ATTACH`, `SET_BREAKPOINT`, `GETREGS`, `GET_FSGS_BASE`, `STEP`, `CONTINUE` |
-| Kernel R/W    | 3     | `KERN_BASE`, `KERN_READ`, `KERN_WRITE`                     |
-| Console       | 6     | `NOTIFY`, `PRINT`, `REBOOT`, `INFO`, `END`, `FOREGROUND_APP` |
-| **Total**     | **69**|                                                            |
-
----
-
-## Building
-
-Release builds require Ubuntu 22.04 and Clang/LLD 18.1.8. The build script
-checks both before publishing an ELF.
-
-```sh
-sudo apt install bash clang-18 lld-18
-```
-
-Build:
-
-```sh
-./build.sh
-```
-
-This builds the SDK first (one-time, cached), then force-rebuilds the debugger
-and installer, and publishes `ps5debug-NG.elf` at the top level. The branding
-contains a 16-hex source/configuration fingerprint.
-
-Forced-path diagnostic builds isolate either write engine:
-
-```sh
-WRITE_DIAG=1 WRITE_PATH=1 ./build.sh  # DMAP only
-WRITE_DIAG=1 WRITE_PATH=2 ./build.sh  # mdbg only
-```
-
-Set `WRITE_DIAG=1` only when a full debugger write trace is required. The
-bootstrap installer always stays quiet, and stock builds log failures only.
-`WRITE_PATH=0` is the normal automatic policy. `./build.sh clean` is disabled;
-clean `debugger/` or `installer/` with `make clean` when required.
-
----
-
-## Deploying
-
-`ps5debug-NG.elf` is loaded onto the PS5 via a umtx-based ELF loader (e.g.
-elfldr from etaHEN-class loaders).
-
-You should see a system notification confirming the payload is alive:
-
-```
-ps5debug-NG v1.3.5 [<build fingerprint>] loaded!
-Firmware: 9.00
-By Pharaoh2k
-```
-
-(`Firmware:` shows the running console's firmware, e.g. `9.00` or `12.40`.)
-
----
-
-## Writing your own client
-
-The protocol is deliberately simple - a raw TCP client in any language can
-drive it. Example: reading the server's branding string and capability level in
-Python (`CMD_BRANDING` and the other version/info commands reply directly with
-no leading status word; status-bearing commands prefix a bit-pair-swapped
-`uint32` status word):
+<details>
+<summary><strong>Minimal Python Client Example (<code>CMD_BRANDING</code>)</strong></summary>
 
 ```python
 import socket, struct
@@ -428,48 +211,58 @@ brand, _, cap = recv_exact(s, length).partition(b"\x00")
 print("server branding:", brand.decode(), "capability:", cap.decode())
 ```
 
-See [PROTOCOL.md](PROTOCOL.md) for the exact byte layout of every command,
-response, and async interrupt packet.
+</details>
 
 ---
 
-## Source layout
+## Building from Source
 
+Release builds require **Ubuntu 22.04** and **Clang/LLD 18.1.8** (verified automatically by `build.sh`):
+
+```sh
+sudo apt install bash clang-18 lld-18
+./build.sh
 ```
+
+`./build.sh` compiles the vendored SDK on first run (cached), rebuilds both `debugger/` and `installer/` with dead-code stripping (`-ffunction-sections -fdata-sections -Wl,--gc-sections`), embeds a 16-hex source/config fingerprint in the branding string, and outputs **`ps5debug-NG.elf`** in the repository root.
+
+<details>
+<summary><strong>Diagnostic Write Builds, Source Layout &amp; SDK Pin</strong></summary>
+
+### Forced-Path Diagnostic Builds
+
+Isolate a specific write engine when debugging write failures (`WRITE_PATH=0` is the default automatic policy; stock builds log failures only):
+
+```sh
+WRITE_DIAG=1 WRITE_PATH=1 ./build.sh  # DMAP only
+WRITE_DIAG=1 WRITE_PATH=2 ./build.sh  # mdbg only
+```
+
+`./build.sh clean` is disabled; run `make -C debugger clean` or `make -C installer clean` directly when needed.
+
+### Source Layout
+
+```text
 .
 ├── build.sh                 # one-command full build
-│
 ├── common/                  # headers + sources shared by both components
 │   ├── include/             # protocol.h, sdk_shim.h, net.h, proc.h, ...
 │   └── source/
-│
 ├── debugger/                # in-SceShellCore wire-protocol debugger
 │   ├── Makefile  source/  include/
 │   └── third_party/         # Zydis (decoder) + Keystone (assembler)
-│
 ├── installer/               # umtx-loaded SceShellCore installer
 │   ├── Makefile  source/
 │   └── source/embedded_inner.S   # embeds debugger.elf via .incbin
-│
 ├── ps5-payload-sdk/         # vendored John Törnblom SDK
 └── third_party/             # keystone-0.9.2 full source (for rebuilds)
 ```
 
-Three source files (`kern_rw_fast.c`, `proc_elf.c`, `proc_remote.c`) and
-`main.c` exist in **both** `debugger/source/` and `installer/source/` because
-they genuinely diverge between the two builds - same code specialized for
-each component's role.
+Three source files (`kern_rw_fast.c`, `proc_elf.c`, `proc_remote.c`) and `main.c` intentionally exist in both `debugger/source/` and `installer/source/` to specialize behavior for each component's role.
 
----
+### SDK Pin
 
-## SDK pin
-
-The vendored SDK is **ps5-payload-sdk v0.38** (commit
-`6ae1470fd50c5791e8a8bb728627e657e36eb55a`, dated 2026-04-02). Upstream:
-https://github.com/ps5-payload-dev/sdk
-
-To upgrade the SDK, replace the vendored source while preserving its symlinks,
-then remove only generated build products:
+Vendored **[ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) v0.38** (commit `6ae1470fd50c5791e8a8bb728627e657e36eb55a`, dated 2026-04-02). To upgrade, replace the vendored source while preserving symlinks, clean generated products, and rebuild:
 
 ```sh
 make -C debugger clean
@@ -478,33 +271,25 @@ rm -rf ps5-payload-sdk/install
 ./build.sh
 ```
 
+</details>
+
 ---
 
 ## Credits
 
-- **jogolden** - original public `ps4debug` and the wire protocol this project
-  indirectly inherits.
-- **Ctn & SiSTRo** - `ps5debug` authors; this project is wire-compatible with
-  their implementation.
-- **DeathRGH** - Frame4 author. Inspiration.
-- **John Törnblom** - `ps5-payload-sdk`, the vendored SDK / toolchain.
-- **Zydis** - x86 disassembler used in decoder-only mode (`ZYAN_NO_LIBC`,
-  `-DNDEBUG`). Third-party, unmodified; MIT-licensed.
-- **Keystone** - LLVM-MC-based assembler; cross-compiled here for the PS5
-  payload (x86-only, `-fno-exceptions -fno-rtti`, static).
-- **EchoStretch, Sonic-Iso** - contributions and testing.
-- **OSR** (OpenSourcereR) - original author.
-- **Pharaoh2k** - author and maintainer.
+| Contributor / Project | Contribution |
+| :--- | :--- |
+| **Pharaoh2k** | Author and maintainer |
+| **OSR** (OpenSourcereR) | Original author |
+| **jogolden** | Original public `ps4debug` and wire-protocol foundation |
+| **Ctn & SiSTRo** | `ps5debug` authors (wire-compatibility target) |
+| **DeathRGH** | Frame4 author and inspiration |
+| **John Törnblom** | `ps5-payload-sdk` vendored SDK and toolchain |
+| **EchoStretch, Sonic-Iso** | Contributions and testing |
+| **Zydis & Keystone** | Unmodified MIT-licensed x86-64 disassembler and LLVM-MC assembler |
 
 ---
 
 ## License
 
-Licensed under the **GNU General Public License v3.0** - see [LICENSE.txt](LICENSE.txt)
-for the full text.
-
-In short:
-- You may use, study, modify, and redistribute this software freely.
-- If you distribute a modified binary, you **must** also make the complete
-  corresponding source code available under the same license.
-- The software is provided **without warranty** of any kind.
+Licensed under the **GNU General Public License v3.0** - see [LICENSE.txt](LICENSE.txt) for full terms. You may use, study, modify, and redistribute this software freely; if you distribute a modified binary, you must make the complete corresponding source code available under GPL-3.0. Provided without warranty of any kind.
